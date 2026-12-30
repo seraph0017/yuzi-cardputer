@@ -1,0 +1,195 @@
+# ABVx Smoke Test
+
+Use this checklist after flashing a release checkpoint.
+
+Record release-gate results in `HARDWARE_ACCEPTANCE.md`; this file defines the
+test procedure rather than serving as a second evidence ledger.
+
+## Boot and Navigation
+
+1. Boot shows the ABVx splash.
+2. Launcher opens with large menu text.
+3. Up/Down moves selection.
+4. OK opens the selected module.
+5. GO returns to launcher.
+
+## Listen / Music
+
+1. Open `LISTEN`.
+2. MP3 list appears quickly.
+3. OK plays a track with waveform.
+4. Up/Down changes volume.
+5. Left/Right changes track.
+6. `1` or `S` toggles shuffle.
+7. In shuffle mode, play/skip through the full library and confirm no track repeats before the cycle completes.
+8. Cyrillic and Hebrew physical filenames open and play directly; `prepare_music.py` remains an optional ASCII-normalization tool.
+9. macOS `._*.MP3` sidecars and their 4 KB FAT aliases do not appear in the Music list.
+10. Cyrillic/Hebrew titles render as glyphs rather than squares in Music List, Track Info, and Listening; long titles marquee without broken UTF-8 characters.
+11. A malformed FAT name shows `Unsupported filename`; Music remains responsive and shuffle continues with the next playable track.
+12. In Music List, Up on the first track wraps to the last track and Down wraps back to the first.
+13. In Launcher, Up on the first app wraps to the last app and Down wraps back to the first.
+14. With Journey active, press `J` from Music List, Track Info, or Listening; Journey reopens without stopping playback.
+15. Let the current track finish while Journey is visible; the next track starts without switching the screen back to Music.
+16. `2` or `I` opens `TRACK INFO`.
+17. `2` or `P` inside Track Info runs the safe probe.
+
+## Read / Write / Voice
+
+1. `READ` opens small and large TXT books.
+2. Line/page navigation works.
+3. Speed mode opens with `1`.
+   On an SD with BOOKS.IDX, check title and author for English/French and
+   Cyrillic metadata, selected long text scrolls from its beginning, other rows
+   stay still, and the chosen book/bookmark still opens. With a missing or bad
+   index, the filename remains usable.
+   Start speed reading with OK and wait longer than the configured screen
+   timeout: the display stays on and words advance. Pause with OK and verify
+   normal timeout resumes; repeat after reaching end or leaving speed reading.
+4. `WRITE` creates, wraps, saves, reopens, edits, and deletes LAT notes.
+5. Cyrillic notes open view-only.
+6. `VOICE` records about 20 seconds, saves, plays, and deletes.
+7. After Voice save/play, `READ`, `WRITE`, and `LISTEN` still show their SD files.
+
+## Inbox / Persistence
+
+1. Open a book, play a track, save a note, and save a Voice recording.
+2. Return to launcher, then open `INBOX`.
+3. Timeline shows `READ`, `LISTEN`, `NOTE`, and `VOICE` events.
+4. Reboot and reopen `INBOX`; events remain visible.
+5. `1` refreshes the internal journal without changing SD availability.
+
+## GNSS / Journey
+
+1. Open `JOURNEY` and inspect `UART B/L`, `NMEA`, `BAD`, and `SAT`. If `UART B` remains zero after 30 seconds, stop: power off and reseat the Cap before any outdoor fix test.
+2. If UART bytes and checksum-valid NMEA counts increase, move outdoors; GNSS Lab should move from `NO FIX` to `FIX` and show coordinates, speed, altitude, and satellites.
+3. Press OK to start; confirm `/sdcard/journeys/J0001/TRACK.CSV` is created with the CSV header and a first valid point.
+4. Leave the device on the Journey or Running screen for at least 30 seconds; confirm a later row is appended, not more than once per 30 seconds.
+5. While Journey is active, GO/BACK keeps the session screen open and shows `STOP FIRST`.
+6. Press `M`, start Music, then press `J`; confirm playback continues, automatic track changes remain on Journey, and point count increases across a logging interval.
+7. Open Reader or Recorder while the session is active; confirm no Journey row is written until returning to an allowed Journey, Launcher, Dashboard, or Music screen.
+8. Return to Journey and press OK STOP; confirm the track file closes and no further rows are appended.
+
+## Running Mode
+
+1. Start a Journey and press Right (`/`) to open `RUNNING`.
+2. Confirm large distance, pace, and elapsed-time fields refresh while the session is active.
+3. Press `M` to open Music without ending the Journey; GO/BACK from Running returns to Journey; OK STOP ends the session.
+
+## Utilities
+
+1. `TIME` stopwatch, timer preset, and alarm work.
+2. `FILES` shows `TRANSFER`, known files open, unsupported files show `FILE INFO`.
+3. `ROUTINES` toggles items, `1` advances day, stats/manage work.
+4. `SETTINGS` shows SD/BAT/Transfer password, About, and SD reprobe.
+5. `D` or `0` opens Dashboard; OK resumes, `1/2/3` shortcuts work.
+
+## Battery / Charging
+
+1. With USB disconnected for 30-60 seconds, record the displayed battery percentage.
+2. Connect USB with the top power switch `ON`; do not interpret an immediate voltage rise as a measured state of charge.
+3. Cardputer ADV cannot expose reliable charging status or battery current. Treat any `+`/animation as inferred only.
+4. After a charging interval, disconnect USB for 30-60 seconds and confirm the settled percentage increased.
+5. Repeat once without Music and Cap, then with each enabled separately, to identify a load that exceeds available charging headroom.
+
+## Transfer
+
+1. `TRANSFER` starts AP.
+2. Network `ABVX-Cardputer` appears.
+3. Join with the generated password displayed on Cardputer. Confirm it changes
+   after stopping and starting Transfer again.
+4. `http://192.168.4.1/api/ping` returns `ping ok`.
+5. `/api/list?path=/music` lists files.
+6. `/api/download?path=/notes/NOTE0001.TXT` downloads when the file exists.
+7. Connections v3: upload TXT, 500-900 KB book, 5-10 MB MP3, then interrupt one upload; verify AP and SD remain available after every case.
+8. Time sync: run `python3 tools/cardputer_time_sync.py sync`, confirm `OK TIME APPLIED`, then compare Time with the Mac clock.
+
+## 0.3.0-rc1 acceptance (new checks; not yet hardware-proven)
+
+1. Preserve a private flash backup before migration. Boot the candidate and check About.
+2. Capture three Voice notes; open Transfer, join its displayed password from Mac,
+   offload without mounted SD. Compare device inventory/hash with local backups.
+   Repeat: copied=0. Do not delete the originals during acceptance.
+3. Run optional local ASR; assess actual 4 kHz notes in RU/UK/EN and noise. A failed
+   or empty transcription must leave WAV and allow retry. Record model/runtime/timing.
+4. On disposable test media, interrupt a sync after additions but before index
+   publication; previous indexed tracks must remain readable. Retry, check hashes,
+   index references and absence of superseded visible tracks. Test full card too.
+5. On disposable backed-up internal data, exercise power loss around Inbox
+   publication. Recover committed log from BAK; never auto-format non-empty SPIFFS.
+6. GNSS: UART bytes -> valid NMEA -> outdoor fix. Disconnect GNSS after fix: no
+   new stale-coordinate rows. Reconnect; resume fresh rows without bridging gap.
+7. Walk/run 20-30 minutes with Music; M/J transitions, auto next track, STOP, CSV
+   close, SD access. Record point count and distance against a known route.
+
+Only after these checks: stable tag, real device video and M5Burner catalog entry.
+# Games smoke check
+
+1. Open `GAMES` from the Launcher and enter `TETRIS`.
+2. Confirm left/right movement, up rotation, down acceleration and Enter drop.
+3. Confirm completed rows disappear and the score/line counter changes.
+4. Press Go/Back and confirm return to `GAMES`, then Go/Back again to Launcher.
+5. Open Music and Journey after leaving Tetris; confirm no audio, GNSS or SD
+   behavior changed. Tetris must not write to SD.
+
+# Games: Klondike and DOOM LITE
+
+1. From `GAMES`, enter `KLONDIKE`; use left/right to move across the top row
+   and up/down to reach the tableau. Enter selects and moves a legal card or
+   open sequence; Go returns to `GAMES`.
+2. Enter `DOOM LITE`; confirm the scene renders without SD, move with up/down,
+   turn with left/right, fire with Enter, and leave with Go.
+3. Reopen Music and Journey after both games. Confirm no reboot, audio stop,
+   GNSS polling error or SD write occurred.
+
+## rc3 Games acceptance
+
+Record release-gate results in `HARDWARE_ACCEPTANCE.md`, with the exact commit.
+
+1. Open Games; start Tetris; turn clockwise. Hold each arrow, rotate near walls,
+   hard-drop, clear a line, pause/resume, restart and leave via Go and Escape.
+   Confirm a full 10x20 field, no clipped NEXT/footer, and restored landscape.
+2. Klondike: draw/recycle the stock, cancel a selection, move a legal run, reject
+   same-colour or wrong-rank placement, build a foundation, scroll a tall column
+   and reveal a hidden card. R must deal again; Go must return to Games.
+3. Doom Lite: move without crossing walls, fire away from enemies without earning
+   kills, hit a target twice, confirm wall occlusion and nearby enemy damage,
+   kill three targets and reach the marked exit. Restart and leave.
+4. Reopen each game, return to Launcher, then open Music and Reader. Check theme,
+   screen dimensions, SD availability and audio after orientation changes.
+5. Film only passing paths for DEMO_PLAN.md. Host render fixtures are not physical
+   display/input acceptance. GPS is paused and is not part of this Games check.
+
+## Unreleased PLAUD mode
+
+Record results in HARDWARE_ACCEPTANCE.md after the owner flashes the build.
+
+1. Launcher PLAUD opens; ENTER starts a note session, not the physical recorder.
+2. Type a note and ENTER; empty ENTER adds a relative marker. GO includes the
+   current draft, ends the session and then returns on the next GO after save.
+3. With SD, inspect notes/Pxxxxxx.TXT: closed state, retained notes/offsets and
+   no overwriting of other files. Import it into Companion and repeat without duplicates.
+4. Without SD, verify RAM ONLY/UNSAVED, retry behavior and explicit discard.
+5. Music/Reader/Games remain accessible. Check interruption/power loss separately;
+   an open saved session must never be reported as a successfully closed session.
+
+## rc6 VIDEO
+
+Use synthetic clips. Test one normal startup, Enter skip and Go skip.
+Open VIDEO, enter a playlist, play, pause, resume, toggle D and exit via Go.
+Record the displayed counters, audio gaps and SD behavior after returning
+to Music and Reader. See [diagnostic definitions](VIDEO.md).
+
+## rc5 storage and emulator regression
+
+1. Use a disposable card. Edit a 512-byte ASCII line, then verify a 513-byte
+   note and a PLAUD session cannot be overwritten. Pull two different same-name
+   files and check both backups.
+2. Repeat a mirror sync. Expect zero unchanged payload copies. Check P/N across
+   entries 256/257 with music stopped. Open an indexed book, move down, exit,
+   change its storage name and matching index name while preserving its digest,
+   then reopen and verify the mark.
+3. Start the [media emulator](EMULATOR_MEDIA.md) with a synthetic virtual SD
+   containing a book and a fresh launcher at index zero. With the bridge running:
+   `python3 tools/emulator/smoke.py build/emulator-media 17865`. The probe checks
+   the guest binary hash, input events, frame advancement and Reader speed round trip.
+   It does not exercise a physical SD or validate the displayed words.

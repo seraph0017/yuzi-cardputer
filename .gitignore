@@ -1,0 +1,23 @@
+build/
+sdkconfig
+sdkconfig.old
+managed_components/
+.DS_Store
+__pycache__/
+*.pyc
+
+sim/abvx-sim
+
+# Yuzi local-only data
+private/
+build-*/
+baseline-*/
+logs/
+.env*
+*.wav
+*.mp3
+*.m4a
+*.pem
+*.key
+*.bin
+*.elf
