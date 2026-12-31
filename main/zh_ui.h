@@ -13,6 +13,15 @@ namespace zh {
 // 240x135 landscape: two 12px lines, 5px gap, ten bottom clear rows.
 constexpr int footerY=113, statusY=96, footerRight=232;
 
+// Inset row, including the blank area after short names. Keep inverted themes intact.
+template<class Canvas> void row(Canvas& c,bool selected,uint16_t fg,uint16_t bg,int height=16,int pad=1) {
+    const uint16_t bar=fg==0xffff && bg==0 ? 0xBDF7 : fg;
+    const int y=c.getCursorY();
+    if(selected)c.fillRect(8,y-pad,224,height+2*pad,bar);
+    c.setTextColor(selected?bg:fg,selected?bar:bg);
+    c.setCursor(12,y);
+}
+
 inline uint32_t next(const char*& s) {
     const unsigned a=static_cast<unsigned char>(*s++);
     if(a<128) return a;
@@ -60,6 +69,14 @@ inline size_t prefix(const char* s,int pixels,int size) {
 inline uint16_t rgb(uint32_t c) {
     return uint16_t(((c>>8)&0xf800)|((c>>5)&0x7e0)|((c>>3)&31));
 }
+// Blend in RGB565 component space, including dark ink on a light selection.
+inline uint16_t strokeShade(uint16_t fg,uint16_t bg,unsigned weight) {
+    auto channel=[=](unsigned shift,unsigned mask) {
+        unsigned a=(fg>>shift)&mask, b=(bg>>shift)&mask;
+        return ((a*weight+b*(16-weight)+8)>>4)<<shift;
+    };
+    return uint16_t(channel(11,31)|channel(5,63)|channel(0,31));
+}
 template<class Canvas> void line(Canvas& c,const char* text,int right=0,int fixedCell=0) {
     int x=c.getCursorX(), y=c.getCursorY();
     if(!right || right>c.width()) right=c.width()==240?footerRight:c.width();
@@ -73,6 +90,7 @@ template<class Canvas> void line(Canvas& c,const char* text,int right=0,int fixe
 #endif
     const auto& st=c.getTextStyle();
     uint16_t fg=rgb(st.fore_rgb888),bg=rgb(st.back_rgb888);
+    const uint16_t shade=strokeShade(fg,bg,n==16?10:8);
     const bool cut=width(text,n)>right-x;
     const int reserve=cut && right-x>=12?12:0;
     const char* s=text;
@@ -93,6 +111,20 @@ template<class Canvas> void line(Canvas& c,const char* text,int right=0,int fixe
             const auto* rows=n==10?zhfont::rows10[id]:n==12?zhfont::rows12[id]:zhfont::rows16[id];
             for(int j=0;j<n;++j){
                 unsigned bits=rows[j];
+                // Expand right/down only into open space, never through a
+                // one-pixel counter or into the next character's gutter.
+                if(cp>=0x3000 && n>=12 && j+1<n && fg!=bg) {
+                    const unsigned above=j?rows[j-1]:0, below=rows[j+1];
+                    const unsigned right=bits<<1;
+                    const unsigned gaps=(right&(bits>>1)) | (above&below);
+                    unsigned edge=(right|above)&~(bits|gaps)&((1u<<(w-1))-1);
+                    while(edge) {
+                        const int first=__builtin_ctz(edge);
+                        const int len=__builtin_ctz(~(edge>>first));
+                        c.drawFastHLine(x+first,y+j,len,shade);
+                        edge&=edge+(1u<<first); // Clear that contiguous run.
+                    }
+                }
                 for(int k=0;bits&&k<w;){
                     if(!(bits&1)){bits>>=1;++k;continue;}
                     const int start=k;

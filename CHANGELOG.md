@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### 鱼籽 P6.5 源码快照 · 2026-12-31
+
+- 新增离线拼音、日常首页、机身速记和待办、Mac 收件及语音工具。
+- 实刷 P6.4.1 已完成首次家庭语音问答。P6.5 新增登录项、认证发现、快捷录音及分类草稿，设备端待验收。
+- 上游说明与自动化分开；公开主机测试核对鱼籽文档及随附的上游 README。
+
 ## 0.3.0-rc6 - 2026-12-13
 
 - Pilot VIDEO with skippable boot playback, single-level folder playlists,

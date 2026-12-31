@@ -1,4 +1,15 @@
 #include "zh_ui.h"
+#include "voice_view.h"
+#include "voice_wire.h"
+#include "home_pair.h"
+#include "home_discovery.h"
+#include <lwip/sockets.h>
+#include "home_view.h"
+#include <esp_wifi_default.h>
+#include <mutex>
+#include "zh_input.h"
+#include "pocket_view.h"
+#include "daily_home.h"
 #include "zh_labels.h"
 #include "video_player.h"
 #include "audio_probe.h"
@@ -133,6 +144,7 @@ bool sd_ready = false;
 httpd_handle_t connection_httpd = nullptr;
 esp_netif_t* connection_ap_netif = nullptr;
 bool connection_stack_ready = false;
+bool transfer_stop_required = false;
 bool connection_wifi_on = false;
 bool connection_http_on = false;
 volatile bool connection_dirty = false;
@@ -189,7 +201,7 @@ uint32_t connection_upload_last_activity_ms = 0;
 
 LGFX_Sprite canvas(&M5.Display);
 
-enum class Screen { Launcher, Dashboard, MusicList, MusicInfo, MusicPlaying, ReaderList, ReaderView, ReaderSpeed, NotesList, NotesView, NotesEdit, NotesDeleteConfirm, RecorderList, RecorderRecording, RecorderPlaying, RecorderDeleteConfirm, TimeApp, FilesList, FilesInfo, FilesDeleteConfirm, Randomizer, HabitsList, HabitsStats, HabitsManage, HabitsEdit, HabitsDisableConfirm, Settings, Connections, InboxList, InboxDetail, GnssLab, Running, Plaud, Games, Message, VideoList, VideoPlaying, BootVideo, MicStats };
+enum class Screen { Launcher, Dashboard, MusicList, MusicInfo, MusicPlaying, ReaderList, ReaderView, ReaderSpeed, NotesList, NotesView, NotesEdit, NotesDeleteConfirm, RecorderList, RecorderRecording, RecorderPlaying, RecorderDeleteConfirm, TimeApp, FilesList, FilesInfo, FilesDeleteConfirm, Randomizer, HabitsList, HabitsStats, HabitsManage, HabitsEdit, HabitsDisableConfirm, Settings, Connections, InboxList, InboxDetail, GnssLab, Running, Plaud, Games, Message, VideoList, VideoPlaying, BootVideo, MicStats, PocketLog, VoiceLink };
 constexpr int LAUNCHER_APP_COUNT = 15;
 enum class Key { None, Up, Down, Left, Right, Ok, Back, Home, One, Two, Backspace };
 enum class VolumeMode { Mute = 0, Mid = 1, Loud = 2 };
@@ -261,6 +273,7 @@ uint32_t ui_anim_last_frame_ms = 0;
 uint32_t marquee_last_frame_ms = 0;
 
 Screen screen = Screen::Launcher;
+bool dailyHome=true;
 int launcher_index = 0;
 std::string message_title;
 std::string message_body;
@@ -364,6 +377,10 @@ constexpr int REC_SAMPLE_RATE = 16000;
 constexpr int REC_RECORD_SAMPLE_RATE = 4000;
 constexpr uint16_t REC_RECORD_BITS = 8;
 constexpr uint32_t REC_RECORD_SECONDS = 20;
+constexpr uint32_t QUESTION_RATE = 16000;
+constexpr uint32_t QUESTION_SECONDS = 5;
+static_assert(QUESTION_RATE*QUESTION_SECONDS==REC_RECORD_SAMPLE_RATE*REC_RECORD_SECONDS);
+static_assert(REC_RECORD_BITS==8);
 constexpr size_t REC_BUFFER_SAMPLES = 1024;
 constexpr uint32_t REC_MIN_SECONDS = 1;
 constexpr uint32_t REC_STOP_GRACE_MS = 120;
@@ -420,6 +437,11 @@ std::string last_note_name;
 Screen note_origin = Screen::NotesList;
 std::string note_original;
 std::string note_input;
+pocket::Board pocketBoard;
+pocket::Store pocketDisk(VOICE_STORE_DIR);
+bool pocketLoaded=false,pocketRequest=false;
+std::string ram_draft;  // One volatile note. Never modify the Voice partition.
+zhinput::Editor ime;
 bool note_edit_existing = false;
 std::string reader_text;
 std::vector<std::string> reader_lines;
@@ -446,6 +468,7 @@ SpeedMode speed_mode = SpeedMode::OneWord;
 bool speed_paused = true;
 uint32_t speed_next_ms = 0;
 TimeMode time_mode = TimeMode::Clock;
+bool clockSet=false;
 int clock_seconds = 0;
 uint32_t clock_base_ms = 0;
 bool stopwatch_running = false;
@@ -499,6 +522,7 @@ void processConnectionTimeSync()
     int64_t local_epoch = static_cast<int64_t>(epoch) + static_cast<int64_t>(offset_min) * 60;
     int64_t day_seconds = local_epoch % 86400;
     if (day_seconds < 0) day_seconds += 86400;
+    clockSet=true;
     clock_seconds = static_cast<int>(day_seconds);
     clock_base_ms = M5.millis();
     portENTER_CRITICAL(&connection_time_mux);
@@ -985,7 +1009,10 @@ KeyEvent pollKey()
         shift_down = raw.pressed;
         return {};
     }
-    if (!raw.pressed) return {};
+    if (!raw.pressed) {
+        if (screen==Screen::VoiceLink && last_key_name==keyNameFromRaw(raw)) last_key_name="";
+        return {};
+    }
     const char* name = keyNameFromRaw(raw);
     if (!strcmp(name, "shift") || !strcmp(name, "fn")) return {};
     const uint32_t now = M5.millis();
@@ -1578,8 +1605,39 @@ void refreshInboxManual()
     dirty = true;
 }
 
+// Only access the already-mounted volume. No mount, format or NVS fallback.
+void servicePocketLog()
+{
+    auto& b=pocketBoard;
+    if (!pocketRequest && !b.pending) return;
+    size_t total=0,used=0;
+    const bool usable=!playing && !mic_pending && !rec_save_pending && !rec_play_file &&
+        !connection_upload_active && esp_spiffs_mounted(VOICE_STORE_LABEL) &&
+        esp_spiffs_info(VOICE_STORE_LABEL,&total,&used)==ESP_OK && total>0 && used<=total;
+    if (pocketRequest) {
+        pocketRequest=false;
+        if (usable && pocketDisk.load(b.items)) {
+            pocketLoaded=true;b.ramOnly=false;
+            b.notice=pocketDisk.recovered?"已恢复上一版":"";
+        } else b.ramOnly=true;
+    }
+    if (b.pending) {
+        // Leave at least a quarter of the volume free for SPIFFS GC and recording.
+        b.ack(usable && pocketLoaded && total-used>=total/4+16384 &&
+              pocketDisk.save(b.items,total-used));
+    }
+    dirty=true;
+}
+
 void processPersistence()
 {
+    if (screen==Screen::Launcher && dailyHome && !pocketLoaded &&
+        !pocketBoard.unsaved && !pocketBoard.ramOnly && !pocketBoard.pending &&
+        !playing && !mic_pending && !rec_save_pending && !rec_play_file && !connection_upload_active) {
+        pocketRequest=true;
+        servicePocketLog();
+    }
+    if (screen==Screen::PocketLog) {servicePocketLog();return;}
     // Internal flash writes are allowed only from the main loop on idle UI
     // screens. App handlers and all audio paths remain write-free.
     const bool safe_screen = screen == Screen::Launcher || screen == Screen::ReaderList ||
@@ -2513,79 +2571,12 @@ std::string utf8TailByChars(const std::string& text, int max_chars)
     return text.substr(start);
 }
 
-std::vector<std::string> wrapUtf8TextColumns(const std::string& text, int max_cols)
+void beginQuickNote()
 {
-    std::vector<std::string> lines;
-    std::string line;
-    std::string word;
-    int line_cols = 0;
-    int word_cols = 0;
-    auto flush_word = [&]() {
-        if (word.empty()) return;
-        if (line_cols > 0 && line_cols + 1 + word_cols > max_cols) {
-            lines.push_back(line);
-            line.clear();
-            line_cols = 0;
-        }
-        if (word_cols > max_cols) {
-            if (!line.empty()) {
-                lines.push_back(line);
-                line.clear();
-                line_cols = 0;
-            }
-            std::string part;
-            int cols = 0;
-            for (size_t i = 0; i < word.size();) {
-                size_t len = utf8CharLen(static_cast<unsigned char>(word[i]));
-                if (i + len > word.size()) len = 1;
-                if (cols >= max_cols) {
-                    lines.push_back(part);
-                    part.clear();
-                    cols = 0;
-                }
-                part.append(word, i, len);
-                ++cols;
-                i += len;
-            }
-            line = part;
-            line_cols = cols;
-        } else {
-            if (line_cols > 0) {
-                line += ' ';
-                ++line_cols;
-            }
-            line += word;
-            line_cols += word_cols;
-        }
-        word.clear();
-        word_cols = 0;
-    };
-    for (size_t i = 0; i < text.size();) {
-        unsigned char c = static_cast<unsigned char>(text[i]);
-        if (c == '\r') { ++i; continue; }
-        if (c == '\n') {
-            flush_word();
-            lines.push_back(line.empty() ? " " : line);
-            line.clear();
-            line_cols = 0;
-            ++i;
-            continue;
-        }
-        if (c == ' ' || c == '\t') {
-            flush_word();
-            ++i;
-            continue;
-        }
-        size_t len = utf8CharLen(c);
-        if (i + len > text.size()) len = 1;
-        word.append(text, i, len);
-        ++word_cols;
-        i += len;
-    }
-    flush_word();
-    if (!line.empty()) lines.push_back(line);
-    if (lines.empty()) lines.push_back("");
-    return lines;
+    ime = {};
+    note_input = ram_draft;
+    note_edit_existing = false;
+    screen = Screen::NotesEdit;
 }
 
 bool saveNewNote(std::string* out_name, std::string* err = nullptr)
@@ -3594,7 +3585,7 @@ void updateAudio()
 }
 
 
-bool startRecording(std::string* err = nullptr)
+bool startRecording(std::string* err = nullptr, bool question = false)
 {
     releaseTransientBuffersForVoice();
     if (!initVoiceStorage()) {
@@ -3613,14 +3604,11 @@ bool startRecording(std::string* err = nullptr)
     rec_mic_chunks = 0;
     rec_last_take = 0;
     rec_buffer.assign(REC_BUFFER_SAMPLES, 0);
-    // Cardputer ADV has no PSRAM. This voice-note profile reserves ~80 KB
-    // before Mic.begin(), then writes only after Mic.end().
-    rec_requested_seconds = REC_RECORD_SECONDS;
-    rec_target_seconds = REC_RECORD_SECONDS;
-    rec_target_ms = REC_RECORD_SECONDS * 1000u;
-    rec_record_sample_rate = REC_RECORD_SAMPLE_RATE;
+    // Use a single 80,000-byte pool. Publish the profile only after Mic.begin succeeds.
+    const uint32_t rate = question ? QUESTION_RATE : REC_RECORD_SAMPLE_RATE;
+    const uint32_t seconds = question ? QUESTION_SECONDS : REC_RECORD_SECONDS;
     rec_record_bits = REC_RECORD_BITS;
-    rec_capture_capacity = static_cast<size_t>(REC_RECORD_SECONDS) * rec_record_sample_rate;
+    rec_capture_capacity = static_cast<size_t>(seconds) * rate;
     rec_capture_byte_capacity = rec_capture_capacity * (rec_record_bits / 8);
     rec_u8_buffer.assign(REC_BUFFER_SAMPLES, 0);
     if (!prepareCaptureChunks()) {
@@ -3635,19 +3623,24 @@ bool startRecording(std::string* err = nullptr)
 
     M5.Speaker.end();
     auto cfg = M5.Mic.config();
-    cfg.sample_rate = rec_record_sample_rate;
+    const auto previous = cfg;
+    cfg.sample_rate = rate;
     cfg.magnification = 128;
     cfg.noise_filter_level = 2;
     M5.Mic.config(cfg);
     mic_pending = false;
     if (!M5.Mic.begin() || !M5.Mic.isRunning()) {
         M5.Mic.end();
+        M5.Mic.config(previous);
         clearCaptureChunks();
         M5.Speaker.begin();
         applyVolume();
         if (err) *err = "mic init";
         return false;
     }
+    rec_requested_seconds = rec_target_seconds = seconds;
+    rec_target_ms = seconds * 1000u;
+    rec_record_sample_rate = rate;
     rec_started_ms = M5.millis();
     screen = Screen::RecorderRecording;
     dirty = true;
@@ -3657,6 +3650,10 @@ bool startRecording(std::string* err = nullptr)
 
 bool saveCapturedRecording(std::string* err = nullptr)
 {
+    if (rec_record_sample_rate == QUESTION_RATE && rec_samples_written < QUESTION_RATE/2) {
+        if (err) *err = "question too short";
+        return false;
+    }
     if (rec_samples_written == 0 || rec_capture_chunks.empty()) {
         if (err) *err = "empty";
         return false;
@@ -3769,7 +3766,7 @@ void finishRecordingStop(bool failed, const std::string& failed_text)
         // RAM queue only. The main loop persists this to internal SPIFFS after
         // Voice exits; no SD or flash write occurs in the audio completion path.
         appendInboxEvent("VOICE", active_recording_name);
-        showMessage("Record saved", active_recording_name + "\n" + dur_line, MessageReturn::Recorder);
+        showMessage(rec_record_sample_rate==QUESTION_RATE ? "Question saved" : "Record saved", active_recording_name + "\n" + dur_line, MessageReturn::Recorder);
     }
     rec_write_error = false;
     rec_write_error_text.clear();
@@ -3781,6 +3778,7 @@ void finishRecordingStop(bool failed, const std::string& failed_text)
     rec_stopped_ms = 0;
     clearCaptureChunks();
     rec_capture_capacity = 0;
+    rec_requested_seconds = rec_target_seconds = REC_RECORD_SECONDS;
     rec_target_ms = REC_RECORD_SECONDS * 1000u;
     rec_record_sample_rate = REC_RECORD_SAMPLE_RATE;
     rec_record_bits = REC_RECORD_BITS;
@@ -4229,7 +4227,7 @@ void openLauncherApp(int index)
     else if (index == 1) { scanBooks(); screen = Screen::ReaderList; blockInput(250); }
     else if (index == 2) { scanNotes(); screen = Screen::NotesList; blockInput(250); }
     else if (index == 3) { scanRecordings(); screen = Screen::RecorderList; blockInput(250); }
-    else if (index == 4) { time_mode = TimeMode::Clock; clock_base_ms = M5.millis(); screen = Screen::TimeApp; blockInput(250); }
+    else if (index == 4) { time_mode = TimeMode::Clock; screen = Screen::TimeApp; blockInput(250); }
     else if (index == 5) { scanFiles(MOUNT_POINT); screen = Screen::FilesList; blockInput(250); }
     else if (index == 6) { random_result = "READY"; screen = Screen::Randomizer; blockInput(250); }
     else if (index == 7) { scanHabits(); screen = Screen::HabitsList; blockInput(250); }
@@ -4341,7 +4339,6 @@ void resumeContext()
             break;
         case ResumeTarget::Time:
             time_mode = TimeMode::Clock;
-            clock_base_ms = M5.millis();
             screen = Screen::TimeApp;
             break;
         case ResumeTarget::Files:
@@ -4393,7 +4390,7 @@ void drawCyberAccent()
 
 void drawLauncher()
 {
-    static const char* labels[] = {"[#] 音乐", "[=] 阅读", "[+] 笔记", "[o] 录音", "[~] 时间", "[*] 文件", "[?] 帮我选", "[x] 习惯", "[%] 设置", "[~] 传输", "[>] 收件箱", "[^] 行程", "[P] PLAUD 标记", "[G] 游戏", "[>] 视频"};
+    static const char* labels[] = {"音乐", "阅读", "笔记", "录音", "时间", "文件", "帮我选", "习惯", "设置", "传输", "收件箱", "行程", "PLAUD 标记", "游戏", "视频"};
     constexpr int launcher_count = sizeof(labels) / sizeof(labels[0]);
     static_assert(launcher_count == LAUNCHER_APP_COUNT, "Launcher count must match navigation");
     canvas.fillScreen(uiBg());
@@ -4426,18 +4423,24 @@ void drawLauncher()
         canvas.setCursor(14,y);
         if(selected) zh::line(canvas,">",26,16);
         canvas.setCursor(32,y);
-        zh::line(canvas,labels[i],226,16);
+        zh::line(canvas,labels[i],200,16);
+        const char* key=i==0?"M":i==2?"N":i==3?"R":"";
+        if (*key) {
+            canvas.setTextColor(selected?bg:hint,selected?bar:bg);
+            canvas.setCursor(212,y+2);
+            zh::line(canvas,key,226,12);
+        }
     }
 
     canvas.setTextSize(1);
     canvas.setTextColor(hint,bg);
-    char resume[48];
-    snprintf(resume,sizeof(resume),"2/S 继续 %s",resumeName());
+    char resume[80];
+    snprintf(resume,sizeof(resume),"2/S %s  左 首页  Q 速记  T 待办",resumeName());
     canvas.setCursor(10,zh::statusY);
     zh::line(canvas,resume,230,12);
     canvas.setTextColor(fg,bg);
     canvas.setCursor(10,zh::footerY);
-    zh::line(canvas,"回车 打开   D 看板   R/N/M 快捷键",230,12);
+    zh::line(canvas,"回车 打开  R 录音  N 笔记  M 播放",230,12);
     canvas.pushSprite(0, 0);
 }
 
@@ -4476,9 +4479,9 @@ void drawDashboard()
     canvas.setTextSize(1);
     canvas.setTextColor(uiDim(), uiBg());
     canvas.setCursor(8, 96);
-    zh::line(canvas,("书 "+dashboardBookName()).c_str(),119);
+    zh::line(canvas,("阅读 "+dashboardBookName()).c_str(),119);
     canvas.setCursor(124, 96);
-    zh::fmt(canvas, "记 %s", dashboardNoteName().c_str());
+    zh::fmt(canvas, "笔记 %s", dashboardNoteName().c_str());
     canvas.setCursor(124, 82);
     zh::fmt(canvas, "录音 %s", dashboardRecordingName().c_str());
     canvas.setCursor(8, zh::footerY);
@@ -4525,10 +4528,10 @@ void drawInboxList()
     canvas.setTextSize(1);
     canvas.setTextColor(uiAccent(), uiBg());
     canvas.setCursor(130, 14);
-    canvas.printf("%d P%d", static_cast<int>(inbox_entries.size()), static_cast<int>(inbox_pending_events.size()));
+    zh::fmt(canvas,"%d条 待存%d", static_cast<int>(inbox_entries.size()), static_cast<int>(inbox_pending_events.size()));
     canvas.setTextColor(uiDim(), uiBg());
     canvas.setCursor(8, 28);
-    zh::fmt(canvas, "存储 %s", zh::status(inbox_status).c_str());
+    zh::fmt(canvas, "位置：%s", zh::status(inbox_status).c_str());
     if (inbox_entries.empty()) {
         canvas.setTextSize(2);
         canvas.setTextColor(uiFg(), uiBg());
@@ -4547,14 +4550,14 @@ void drawInboxList()
         for (int i = start; i < end; ++i) {
             InboxEventView ev = parseInboxEvent(inbox_entries[i]);
             canvas.setCursor(8, 44 + (i - start) * 23);
-            canvas.setTextColor(i == inbox_cursor ? uiBg() : uiFg(), i == inbox_cursor ? uiFg() : uiBg());
+            zh::row(canvas,i == inbox_cursor,uiFg(),uiBg());
             zh::fmt(canvas, "%c%s %s", i == inbox_cursor ? '>' : ' ', zh::label(ev.type.c_str()), ev.detail.c_str());
         }
     }
     canvas.setTextSize(1);
     canvas.setTextColor(uiDim(), uiBg());
     canvas.setCursor(8, zh::footerY);
-    zh::line(canvas, "回车 详情   1 刷新   GO 返回");
+    zh::line(canvas, inbox_entries.empty() ? "1 刷新   GO 返回" : "回车 详情   1 刷新   GO 返回");
     canvas.pushSprite(0, 0);
 }
 
@@ -4615,7 +4618,8 @@ void drawHabitsList()
     canvas.setTextSize(1);
     canvas.setTextColor(uiAccent(), uiBg());
     canvas.setCursor(8, 24);
-    zh::fmt(canvas, "第%d天  %d/%d  %d%%", habit_day, done_count, static_cast<int>(habits.size()), pct);
+    if (habits.empty()) zh::fmt(canvas,"第 %d 天",habit_day);
+    else zh::fmt(canvas, "第%d天  %d/%d  %d%%", habit_day, done_count, static_cast<int>(habits.size()), pct);
     if (habits.empty()) {
         canvas.setTextSize(2);
         canvas.setTextColor(uiFg(), uiBg());
@@ -4624,7 +4628,7 @@ void drawHabitsList()
         canvas.setTextSize(1);
         canvas.setTextColor(uiDim(), uiBg());
         canvas.setCursor(8, 72);
-        zh::line(canvas, "/sdcard/habits");
+        zh::line(canvas, disabled_habit_count ? "可恢复已停用的习惯" : "按左键进入管理，添加习惯");
     } else {
         int rows = 3;
         int start = std::max(0, habits_cursor - 1);
@@ -4666,7 +4670,11 @@ void drawHabitsStats()
     canvas.setTextSize(1);
     canvas.setTextColor(uiAccent(), uiBg());
     canvas.setCursor(8, 24);
-    zh::fmt(canvas, "周期 < %d天 >", days);
+    zh::fmt(canvas, "最近 %d 天", days);
+    if (habits.empty()) {
+        canvas.setCursor(8,52);
+        zh::line(canvas,"暂无打卡记录");
+    }
     canvas.setTextSize(2);
     for (int i = 0; i < rows; ++i) {
         int done = habitDoneCount(habits[i].id, start_day, habit_day);
@@ -4676,7 +4684,9 @@ void drawHabitsStats()
         canvas.setTextColor(uiFg(), uiBg());
         zh::line(canvas,habits[i].title.c_str(),94);
         canvas.setCursor(98,39+i*19);
-        zh::fmt(canvas,"%d/%d S%d",done,days,streak);
+        zh::fmt(canvas,"%d/%d",done,days);
+        canvas.setCursor(176,41+i*19);
+        zh::line(canvas,("连续"+std::to_string(streak)).c_str(),232,12);
     }
     for (int i = rows; i < static_cast<int>(habits.size()); ++i) {
         total_done += habitDoneCount(habits[i].id, start_day, habit_day);
@@ -4684,9 +4694,10 @@ void drawHabitsStats()
     canvas.setTextSize(1);
     canvas.setTextColor(uiDim(), uiBg());
     canvas.setCursor(8, zh::statusY);
-    zh::fmt(canvas, "合计 %d/%d %d%%", total_done, total_possible, (total_done * 100) / total_possible);
+    if (habits.empty()) zh::line(canvas,"先添加习惯，再开始打卡");
+    else zh::fmt(canvas, "合计 %d/%d %d%%", total_done, total_possible, (total_done * 100) / total_possible);
     canvas.setCursor(8, zh::footerY);
-    zh::line(canvas, "左右 7/30/365天   GO 返回");
+    zh::line(canvas, "左右 切换周期   GO 返回");
     canvas.pushSprite(0, 0);
 }
 
@@ -4701,7 +4712,7 @@ void drawHabitsManage()
     zh::line(canvas, "管理习惯");
     for (int i = 0; i < 4; ++i) {
         canvas.setCursor(8, 23 + i * 18);
-        canvas.setTextColor(i == habits_manage_cursor ? uiBg() : uiFg(), i == habits_manage_cursor ? uiFg() : uiBg());
+        zh::row(canvas,i == habits_manage_cursor,uiFg(),uiBg());
         zh::fmt(canvas, "%c %s", i == habits_manage_cursor ? '>' : ' ', items[i]);
     }
     canvas.setTextSize(1);
@@ -4778,9 +4789,13 @@ void drawMusicList()
         zh::line(canvas, sd_ready ? "暂无音乐" : "未插 SD 卡");
         canvas.setTextSize(1);
         canvas.setCursor(8, 76);
-        zh::fmt(canvas,"%s R%lu M%lu", zh::label(music_scan_status.c_str()),
-                      static_cast<unsigned long>(music_raw_entries),
-                      static_cast<unsigned long>(music_mp3_entries));
+        zh::line(canvas,"MP3 目录 /sdcard/music/");
+        if (sd_ready) {
+            canvas.setCursor(8,zh::statusY);
+            zh::fmt(canvas,"%s R%lu M%lu", zh::label(music_scan_status.c_str()),
+                    static_cast<unsigned long>(music_raw_entries),
+                    static_cast<unsigned long>(music_mp3_entries));
+        }
     } else {
         int start = std::max(0, selected_track - 1);
         start = std::min(start, std::max(0, static_cast<int>(tracks.size()) - 3));
@@ -4789,12 +4804,12 @@ void drawMusicList()
             const int y = 38 + (i - start) * 24;
             const bool selected = i == selected_track;
             const uint16_t fg = selected ? uiBg() : uiFg();
-            const uint16_t bg = selected ? uiFg() : uiBg();
-            if (selected) canvas.fillRect(4, y - 2, SCREEN_W - 8, 22, bg);
+            const uint16_t bg = selected ? (theme_mode==ThemeMode::White ? 0xBDF7 : uiFg()) : uiBg();
+            if (selected) canvas.fillRect(8, y - 2, 224, 20, bg);
             const char marker = i == selected_track ? '>' : (musicStorageNameNeedsImport(tracks[i]) ? '!' : ' ');
             canvas.setTextSize(2);
             canvas.setTextColor(fg, bg);
-            canvas.setCursor(8, y);
+            canvas.setCursor(12, y);
             canvas.print(marker);
             drawMusicUtf8Line(28, y, musicDisplayName(tracks[i]), 16, selected, fg, bg);
         }
@@ -4802,7 +4817,7 @@ void drawMusicList()
     canvas.setTextSize(1);
     canvas.setTextColor(uiDim(), uiBg());
     canvas.setCursor(8, zh::footerY);
-    zh::line(canvas, "回车 播放   2 详情   1 随机");
+    zh::line(canvas, tracks.empty() ? "GO 返回" : "回车 播放  2 详情  1 随机  GO 返回");
     canvas.pushSprite(0, 0);
 }
 
@@ -4833,7 +4848,7 @@ void drawMusicInfo()
     canvas.setTextSize(1);
     canvas.setTextColor(uiDim(), uiBg());
     canvas.setCursor(8, zh::footerY);
-    zh::line(canvas, "回车 播放   2 检测   GO 返回");
+    zh::line(canvas, tracks.empty() ? "GO 返回" : "回车 播放   2 检测   GO 返回");
     canvas.pushSprite(0, 0);
 }
 
@@ -4873,7 +4888,8 @@ void drawNotesList()
     canvas.setTextSize(2);
     canvas.setTextColor(uiFg(), uiBg());
     canvas.setCursor(8, 8);
-    if (notes_cursor == 0) zh::line(canvas, notes.empty() ? "笔记 0/0" : "新建笔记");
+    if (notes_cursor==0 && !ram_draft.empty()) zh::line(canvas,"笔记  草稿");
+    else if (notes_cursor == 0) zh::fmt(canvas,"笔记  %d 条",static_cast<int>(notes.size()));
     else zh::fmt(canvas, "笔记 %d/%d", notes_cursor, static_cast<int>(notes.size()));
     canvas.setTextSize(1);
     canvas.setTextColor(uiAccent(), uiBg());
@@ -4887,8 +4903,8 @@ void drawNotesList()
     int end = std::min(total, start + rows);
     for (int i = start; i < end; ++i) {
         canvas.setCursor(8, 30 + (i - start) * 21);
-        canvas.setTextColor(i == notes_cursor ? uiBg() : uiFg(), i == notes_cursor ? uiFg() : uiBg());
-        if (i == 0) zh::fmt(canvas, "%c 新建笔记", i == notes_cursor ? '>' : ' ');
+        zh::row(canvas,i == notes_cursor,uiFg(),uiBg());
+        if (i == 0) zh::fmt(canvas, "%c %s", i == notes_cursor ? '>' : ' ', ram_draft.empty() ? "新建笔记" : "继续草稿");
         else {
             std::string label = notes[i - 1];
             if (i == notes_cursor) label = marqueeText(label, 13);
@@ -4899,12 +4915,12 @@ void drawNotesList()
         canvas.setTextSize(1);
         canvas.setTextColor(uiDim(), uiBg());
         canvas.setCursor(8, zh::statusY);
-        zh::line(canvas, "暂无笔记");
+        zh::line(canvas, !ram_draft.empty() ? "草稿仅在内存，断电丢失" : sd_ready ? "暂无笔记" : "无卡可暂存一条，断电丢失");
     }
     canvas.setTextSize(1);
     canvas.setTextColor(uiDim(), uiBg());
     canvas.setCursor(8, zh::footerY);
-    zh::line(canvas, "回车打开  1 新建  退格删除  GO 返回");
+    zh::line(canvas, notes_cursor==0 ? "回车 进入   GO 返回" : "回车 打开   退格 删除   GO 返回");
     canvas.pushSprite(0, 0);
 }
 
@@ -5169,7 +5185,11 @@ void drawMusicUtf8Line(int x, int y, const std::string& text, int max_cols,
 void drawTextLineSmart(int x, int y, const std::string& text)
 {
     canvas.setCursor(x, y);
-    if (zh::hasHan(text.c_str())) zh::line(canvas,text.c_str());
+    if (zh::hasHan(text.c_str())) {
+        const int cell=zh::width(text.c_str(),16)<=zh::footerRight-x ? 16 : 12;
+        canvas.setCursor(x,y+(16-cell)/2);
+        zh::line(canvas,text.c_str(),zh::footerRight,cell);
+    }
     else if (containsCyrillic(text)) {
         drawMixedTextLine(x, y, text, 2);
     } else {
@@ -5184,7 +5204,9 @@ void drawNotesView()
     canvas.setTextSize(1);
     canvas.setTextColor(uiAccent(), uiBg());
     canvas.setCursor(8, 5);
-    zh::fmt(canvas, "%s %d/%d", active_note_name.c_str(), reader_lines.empty() ? 0 : reader_scroll + 1, static_cast<int>(reader_lines.size()));
+    zh::line(canvas,active_note_name.c_str(),148);
+    canvas.setCursor(154,5);
+    zh::fmt(canvas,"%d/%d",reader_lines.empty() ? 0 : reader_scroll+1,static_cast<int>(reader_lines.size()));
     canvas.setTextSize(2);
     canvas.setTextColor(uiFg(), uiBg());
     if (reader_lines.empty()) {
@@ -5204,36 +5226,96 @@ void drawNotesView()
     canvas.pushSprite(0, 0);
 }
 
-void drawNotesEdit()
+void drawTextEditor(const zhinput::Editor& editor,const std::string& body,const char* title,bool local)
 {
     canvas.fillScreen(uiBg());
     drawCyberAccent();
     canvas.setTextSize(2);
-    canvas.setTextColor(uiFg(), uiBg());
-    canvas.setCursor(8, 4);
-    zh::line(canvas, note_edit_existing ? "编辑笔记" : "新建笔记");
+    canvas.setTextColor(uiFg(),uiBg());
+    canvas.setCursor(8,4);
+    zh::line(canvas,title);
     canvas.setTextSize(1);
-    canvas.setTextColor(uiAccent(), uiBg());
-    canvas.setCursor(8, 23);
-    zh::line(canvas, "拉丁字母 / 转写");
-    canvas.setTextSize(2);
-    canvas.setTextColor(uiFg(), uiBg());
-    std::string display_text = note_input;
-    std::string tail = utf8TailByChars(display_text, 57);
-    std::vector<std::string> lines = wrapUtf8TextColumns(tail, 19);
-    int start = std::max(0, static_cast<int>(lines.size()) - 3);
-    for (int row = 0; row < 3; ++row) {
-        canvas.setCursor(8, 39 + row * 19);
-        int idx = start + row;
-        if (idx < static_cast<int>(lines.size())) zh::line(canvas,lines[idx].c_str());
+    canvas.setTextColor(uiAccent(),uiBg());
+    canvas.setCursor(93,6);
+    zh::fmt(canvas,"%s  %u/512",editor.chinese ? "拼音" : "英文",unsigned(body.size()));
+
+    // Wrap from the beginning so the text stays still while typing.
+    // Keep only the final two rows and leave room for the caret.
+    std::string lines[2];
+    int row=0;
+    for (const char* tail=body.c_str(); *tail;) {
+        auto len=zh::prefix(tail,216,16);
+        if (!len) break;
+        // Keep short ASCII groups (e.g. 14:30) intact across a wrap.
+        auto latin=[](char c){return c>' ' && static_cast<unsigned char>(c)<127;};
+        if (latin(tail[len]) && latin(tail[len-1])) {
+            auto first=len;
+            while (first && latin(tail[first-1])) --first;
+            if (first && strcspn(tail+first," ")<=21) len=first;
+        }
+        if (row==2) {lines[0].swap(lines[1]);row=1;}
+        lines[row++].assign(tail,len);
+        tail+=len;
     }
+    canvas.setTextSize(2);
+    canvas.setTextColor(uiFg(),uiBg());
+    for (int i=0;i<std::max(1,row);++i) {
+        canvas.setCursor(8,26+i*20);
+        zh::line(canvas,lines[i].c_str());
+    }
+    canvas.fillRect(canvas.getCursorX()+1,canvas.getCursorY()+1,2,14,uiAccent());
     canvas.setTextSize(1);
-    canvas.setTextColor(uiDim(), uiBg());
-    canvas.setCursor(8, zh::statusY);
-    canvas.printf("TXT %d/512", static_cast<int>(note_input.size()));
-    canvas.setCursor(8, zh::footerY);
-    zh::line(canvas, "回车 保存   GO 取消");
-    canvas.pushSprite(0, 0);
+    canvas.setTextColor(uiAccent(),uiBg());
+    canvas.setCursor(8,68);
+    if (editor.full) zh::line(canvas,"空间不足，请先退格");
+    else if (editor.pending()) {
+        zh::line(canvas,editor.spelling.c_str(),149);
+        canvas.setCursor(155,68);
+        if (editor.count) zh::fmt(canvas,"%d/%d 页",editor.page+1,editor.pages());
+        else zh::line(canvas,editor.spelling.size()==16 ? "拼音已满" : "暂无候选");
+    } else zh::line(canvas,editor.chinese ? "输入拼音   Tab 切英文" : "直接输入   Tab 切拼音");
+    if (editor.pending() && editor.count) {
+        for (int i=0;i<3;++i) {
+            const auto word=editor.candidate(i);
+            if (word.empty()) break;
+            int x=8+75*i;
+            canvas.setCursor(x,86);
+            canvas.setTextColor(uiAccent(),uiBg());
+            zh::fmt(canvas,"%d",i+1);
+            canvas.setTextColor(uiFg(),uiBg());
+            canvas.setCursor(x+10,84);
+            zh::line(canvas,word.c_str(),x+74,16);
+        }
+    } else {
+        canvas.setTextColor(uiDim(),uiBg());
+        canvas.setCursor(8,88);
+        zh::line(canvas,editor.pending() ? "逐字输入或 Tab 转英文" :
+                 local ? (pocketLoaded?"保存到机身，无需 SD 卡":"仅内存，断电丢失") :
+                 !sd_ready ? (note_edit_existing ? "原卡未就绪" : "仅内存暂存，断电丢失") : "保存到 SD 卡");
+    }
+    canvas.setCursor(8,zh::footerY);
+    canvas.setTextColor(uiFg(),uiBg());
+    if (editor.pending()) zh::line(canvas,editor.count ? (editor.pages()>1 ? "1-3 选字  ,/ 翻页  GO 清拼音" : "空格 首选  1-3 选字  GO 清拼音") : "退格 修改   GO 清拼音");
+    else zh::line(canvas,local && !pocketLoaded ? "回车 暂存   GO 取消" : !local && !sd_ready && !note_edit_existing ? "回车 暂存   GO 取消" : "回车 保存   GO 取消");
+    canvas.pushSprite(0,0);
+}
+
+void drawNotesEdit()
+{
+    drawTextEditor(ime,note_input,note_edit_existing ? "编辑笔记" : ram_draft.empty() ? "新建笔记" : "继续草稿",false);
+}
+
+void drawPocketLog()
+{
+    const auto& b=pocketBoard;
+    if (b.mode==pocket::Edit) {
+        const char* title=b.editing<0 ? (b.tab==pocket::Quick?"新建速记":"新建待办") :
+                                       (b.tab==pocket::Quick?"编辑速记":"编辑待办");
+        drawTextEditor(b.ime,b.text,title,true);
+    } else {
+        pocket::draw(canvas,b,uiFg(),uiBg(),uiAccent(),uiDim());
+        canvas.pushSprite(0,0);
+    }
 }
 
 void drawNotesDeleteConfirm()
@@ -5243,7 +5325,7 @@ void drawNotesDeleteConfirm()
     canvas.setTextSize(2);
     canvas.setTextColor(uiAccent(), uiBg());
     canvas.setCursor(8, 8);
-    zh::line(canvas, "确认删除？");
+    zh::line(canvas, "删除笔记？");
     canvas.setTextColor(uiFg(), uiBg());
     canvas.setCursor(8, 42);
     if (notes_cursor > 0 && notes_cursor <= static_cast<int>(notes.size())) {
@@ -5254,7 +5336,7 @@ void drawNotesDeleteConfirm()
     canvas.setTextSize(1);
     canvas.setTextColor(uiDim(), uiBg());
     canvas.setCursor(8, 88);
-    zh::line(canvas, "仅删除文件，操作不可撤销");
+    zh::line(canvas, "删除后不可恢复");
     canvas.setCursor(8, zh::footerY);
     zh::line(canvas, "回车 删除   GO 保留");
     canvas.pushSprite(0, 0);
@@ -5424,7 +5506,7 @@ void drawRecorderList()
     canvas.setTextSize(2);
     canvas.setTextColor(uiFg(), uiBg());
     canvas.setCursor(8, 5);
-    if (recorder_cursor == 0) zh::line(canvas, recordings.empty() ? "录音 0/0" : "新建录音");
+    if (recorder_cursor == 0) zh::fmt(canvas,"录音  %d 条",static_cast<int>(recordings.size()));
     else zh::fmt(canvas, "录音 %d/%d", recorder_cursor, static_cast<int>(recordings.size()));
     canvas.setTextSize(1);
     canvas.setTextColor(uiAccent(), uiBg());
@@ -5437,35 +5519,26 @@ void drawRecorderList()
     int end = std::min(total, start + 3);
     for (int i = start; i < end; ++i) {
         canvas.setTextSize(2);
-        const int row_y = 26 + (i - start) * 29;
+        const int row_y = 26 + (i - start) * 21;
         canvas.setCursor(8, row_y);
-        canvas.setTextColor(i == recorder_cursor ? uiBg() : uiFg(), i == recorder_cursor ? uiFg() : uiBg());
+        zh::row(canvas,i == recorder_cursor,uiFg(),uiBg());
         if (i == 0) {
             zh::fmt(canvas, "%c 新建录音", i == recorder_cursor ? '>' : ' ');
-            canvas.setTextSize(1);
-            canvas.setTextColor(uiDim(), uiBg());
-            canvas.setCursor(28, row_y + 16);
-            zh::line(canvas, "回车 短录   2 测试音");
         } else {
             std::string label = recordings[i - 1];
-            if (i == recorder_cursor) label = marqueeText(label, 11);
+            if (i == recorder_cursor) label = marqueeText(label, 19);
             zh::fmt(canvas, "%c %s", i == recorder_cursor ? '>' : ' ', label.c_str());
-            canvas.setTextSize(1);
-            canvas.setTextColor(uiDim(), uiBg());
-            canvas.setCursor(28, row_y + 16);
-            zh::line(canvas, zh::label(recordingMetaLine(recordings[i - 1]).c_str()));
         }
     }
-    if (recordings.empty()) {
-        canvas.setTextSize(1);
-        canvas.setTextColor(uiDim(), uiBg());
-        canvas.setCursor(8, zh::statusY);
-        zh::line(canvas, "暂无录音");
-    }
     canvas.setTextSize(1);
+    canvas.setTextColor(uiAccent(), uiBg());
+    canvas.setCursor(8, zh::statusY);
+    if (recorder_cursor>0 && recorder_cursor<total)
+        zh::line(canvas, zh::label(recordingMetaLine(recordings[recorder_cursor-1]).c_str()));
+    else zh::line(canvas, "1 麦克风检测   2 播放测试音");
     canvas.setTextColor(uiDim(), uiBg());
     canvas.setCursor(8, zh::footerY);
-    zh::line(canvas, "1 测麦  2 测试音  回车 播放/录音");
+    zh::line(canvas, recorder_cursor==0 ? "回车 开始录音   GO 返回" : "回车 回放   退格 删除   GO 返回");
     canvas.pushSprite(0, 0);
 }
 
@@ -5498,13 +5571,20 @@ void drawRecorderRecording()
     canvas.setTextSize(2);
     canvas.setTextColor(uiFg(), uiBg());
     canvas.setCursor(8, 8);
-    zh::line(canvas, "正在录音");
+    const bool question = rec_record_sample_rate==QUESTION_RATE;
+    zh::line(canvas, rec_save_pending ? "保存录音" : rec_write_error ? "录音异常" : question ? "语音提问" : "正在录音");
+    if (question) {
+        canvas.setCursor(148,10);
+        canvas.setTextColor(uiAccent(),uiBg());
+        zh::line(canvas,"16 kHz",232,12);
+        canvas.setTextColor(uiFg(),uiBg());
+    }
     canvas.setCursor(8, 34);
     zh::line(canvas, active_recording_name.c_str(), 137);
     canvas.setTextSize(1);
     canvas.setTextColor(uiDim(), uiBg());
     canvas.setCursor(139, 38);
-    zh::fmt(canvas, "%lu/%lu秒", static_cast<unsigned long>(rec_requested_seconds), static_cast<unsigned long>(rec_target_seconds));
+    zh::fmt(canvas, "上限 %lu 秒", static_cast<unsigned long>(rec_target_seconds));
     canvas.setTextSize(2);
     canvas.setCursor(8, 58);
     canvas.setTextColor(uiAccent(), uiBg());
@@ -5513,7 +5593,7 @@ void drawRecorderRecording()
         canvas.setTextSize(1);
         canvas.setCursor(8, 85);
         const uint32_t remaining = rec_save_due_ms > M5.millis() ? rec_save_due_ms - M5.millis() : 0;
-        zh::fmt(canvas, "等待写入 %lu秒", static_cast<unsigned long>((remaining + 999) / 1000));
+        zh::fmt(canvas, "等待写入 %lu 秒", static_cast<unsigned long>((remaining + 999) / 1000));
     } else if (rec_write_error) {
         zh::line(canvas, "写入失败");
     } else {
@@ -5525,13 +5605,14 @@ void drawRecorderRecording()
         drawWaveform(pcm_chunk, 1, true);
         canvas.setTextSize(1);
         canvas.setCursor(8, 98);
-        zh::fmt(canvas, "计时 %s  CH %lu  TAKE %lu",clk_dur,
+        if (question) zh::line(canvas,"2 停录并发往家庭 Mac");
+        else zh::fmt(canvas, "计时 %s  CH %lu  TAKE %lu",clk_dur,
                 static_cast<unsigned long>(rec_mic_chunks), static_cast<unsigned long>(rec_last_take));
     }
     canvas.setTextSize(1);
     canvas.setTextColor(uiDim(), uiBg());
     canvas.setCursor(8, zh::footerY);
-    zh::line(canvas, "回车或 GO 停止并保存");
+    zh::line(canvas, rec_save_pending ? "正在写入，请稍候" : rec_write_error ? "回车或 GO 停止" : "回车或 GO 停止并保存");
     canvas.pushSprite(0, 0);
 }
 
@@ -5547,7 +5628,7 @@ void drawRecorderPlaying()
     zh::fmt(canvas, "%s", active_recording_name.c_str());
     canvas.setCursor(8, 58);
     canvas.setTextColor(uiAccent(), uiBg());
-    canvas.printf("CH:%lu PP:%d", static_cast<unsigned long>(rec_play_chunks),
+    zh::fmt(canvas,"CH %lu  PP %d", static_cast<unsigned long>(rec_play_chunks),
                   rec_play_chunks ? voice_max - voice_min : 0);
     drawWaveform(pcm_chunk, 1);
     canvas.setTextSize(1);
@@ -5580,9 +5661,9 @@ void drawReaderList()
         zh::line(canvas, sd_ready ? "暂无书籍" : "未插 SD 卡");
         canvas.setTextSize(1);
         canvas.setCursor(8, 76);
-        canvas.println("/sdcard/books/EN1.TXT");
+        zh::line(canvas, "请将 TXT 文件放入");
         canvas.setCursor(8, 90);
-        canvas.println("/sdcard/books/RU1.TXT");
+        zh::line(canvas,"/sdcard/books/");
     } else {
         int rows = 4;
         int start = std::max(0, selected_book - 1);
@@ -5590,7 +5671,7 @@ void drawReaderList()
         int end = std::min(static_cast<int>(books.size()), start + rows);
         for (int i = start; i < end; ++i) {
             canvas.setCursor(8, 30 + (i - start) * 21);
-            canvas.setTextColor(i == selected_book ? uiBg() : uiFg(), i == selected_book ? uiFg() : uiBg());
+            zh::row(canvas,i == selected_book,uiFg(),uiBg());
             std::string label = bookDisplayName(books[i]);
             if (i == selected_book && !std::any_of(label.begin(), label.end(), [](unsigned char c){return c>=128;})) label = reader_catalog::marquee(label, 12, M5.millis() - book_marquee_started_ms);
             const bool bookmarked = reader_bookmarks.count(bookmarkKey(books[i])) || reader_stream_bookmarks.count(bookmarkKey(books[i]));
@@ -5600,7 +5681,7 @@ void drawReaderList()
     canvas.setTextSize(1);
     canvas.setTextColor(uiDim(), uiBg());
     canvas.setCursor(8, zh::footerY);
-    zh::line(canvas, "回车 阅读   * 书签   GO 返回");
+    zh::line(canvas, books.empty() ? "GO 返回" : "回车 阅读   * 书签   GO 返回");
     canvas.pushSprite(0, 0);
 }
 
@@ -5611,11 +5692,13 @@ void drawReaderView()
     canvas.setTextSize(1);
     canvas.setTextColor(uiAccent(), uiBg());
     canvas.setCursor(8, 5);
+    zh::line(canvas,active_book_name.c_str(),148);
+    canvas.setCursor(154,5);
     if (reader_streaming) {
         int pct = reader_stream_file_size ? static_cast<int>(reader_stream_offset * 100 / reader_stream_file_size) : 0;
-        zh::fmt(canvas, "%s %d%%", active_book_name.c_str(), pct);
+        zh::fmt(canvas, "进度 %d%%", pct);
     } else {
-        zh::fmt(canvas, "%s %d/%d", active_book_name.c_str(), reader_lines.empty() ? 0 : reader_scroll + 1, static_cast<int>(reader_lines.size()));
+        zh::fmt(canvas,"%d/%d",reader_lines.empty() ? 0 : reader_scroll+1,static_cast<int>(reader_lines.size()));
     }
     canvas.setTextSize(2);
     canvas.setTextColor(uiFg(), uiBg());
@@ -5698,7 +5781,11 @@ void drawReaderSpeed()
     int cols = utf8Columns(text);
     int size = cols <= 10 ? 3 : 2;
     if (text.size() > 48) text = text.substr(0, zh::prefix(text.c_str(), 240, 10));
-    if (zh::hasHan(text.c_str())) { canvas.setTextSize(2); canvas.setCursor(8,62); zh::line(canvas,text.c_str()); }
+    if (zh::hasHan(text.c_str())) {
+        const int cell=zh::width(text.c_str(),16)<=224 ? 16 : 12;
+        canvas.setCursor(std::max(8,(SCREEN_W-zh::width(text.c_str(),cell))/2),62);
+        zh::line(canvas,text.c_str(),232,cell);
+    }
     else if (cyr) {
         int width = cols * 6 * size;
         drawMixedTextLine(std::max(0, (SCREEN_W - width) / 2), size == 3 ? 62 : 66, text, size);
@@ -5830,14 +5917,14 @@ void drawTimeApp()
         canvas.setTextSize(1);
         canvas.setTextColor(uiAccent(), uiBg());
         canvas.setCursor(8, zh::statusY);
-        zh::fmt(canvas, "设置:%s   1 切换", timeFieldName());
+        zh::fmt(canvas, "正在调整：%s   上下 加减", timeFieldName());
     } else if (time_mode == TimeMode::Stopwatch) {
         uint32_t ms = stopwatchDisplayMs();
         uint32_t sec = ms / 1000;
         snprintf(buf, sizeof(buf), "%02lu:%02lu:%02lu.%lu", static_cast<unsigned long>(sec / 3600), static_cast<unsigned long>((sec / 60) % 60), static_cast<unsigned long>(sec % 60), static_cast<unsigned long>((ms / 100) % 10));
         canvas.setTextSize(2);
         canvas.setTextColor(uiFg(), uiBg());
-        canvas.setCursor(8, 52);
+        canvas.setCursor(60, 52);
         canvas.print(buf);
         canvas.setTextSize(1);
         canvas.setTextColor(stopwatch_running ? uiAccent() : uiDim(), uiBg());
@@ -5865,7 +5952,10 @@ void drawTimeApp()
     canvas.setTextColor(uiDim(), uiBg());
     canvas.setCursor(8, zh::footerY);
     if (time_mode == TimeMode::Timer && timer_done) canvas.print(alertProbe.line);
-    else zh::line(canvas, time_mode == TimeMode::Timer ? "回车 启动/暂停  1 预设  左右 模式" : "回车 开启  1 切换/复位  左右 模式");
+    else if (time_mode == TimeMode::Clock) zh::line(canvas,"1 切换时分秒  左右 模式  GO 返回");
+    else if (time_mode == TimeMode::Stopwatch) zh::line(canvas,stopwatch_running ? "回车 暂停  1 复位  左右 模式" : "回车 开始  1 复位  左右 模式");
+    else if (time_mode == TimeMode::Timer) zh::line(canvas,timer_running ? "回车 暂停  1 复位  左右 模式" : "回车 启动  1 预设  左右 模式");
+    else zh::line(canvas,alarm_ringing ? "回车 停铃   GO 返回" : "回车开关 1切换 上下调整 左右模式");
     canvas.pushSprite(0, 0);
 }
 
@@ -5919,7 +6009,7 @@ void drawFilesList()
     if (sdUsage(&total, &free_b) && total >= free_b) {
         zh::fmt(canvas, "SD 可用%s 已用%s", formatBytes(free_b).c_str(), formatBytes(total - free_b).c_str());
     } else {
-        zh::line(canvas, "SD 可用-- 已用--");
+        zh::line(canvas, "SD 容量未知");
     }
     if (file_entries.empty()) {
         canvas.setTextSize(2);
@@ -5929,7 +6019,7 @@ void drawFilesList()
         canvas.setTextSize(1);
         canvas.setTextColor(uiDim(), uiBg());
         canvas.setCursor(8, zh::statusY);
-        zh::line(canvas, "1 根目录   GO 返回");
+        zh::line(canvas, "1 返回根目录");
     } else {
         int rows = 3;
         int start = std::max(0, files_cursor - 1);
@@ -5939,7 +6029,7 @@ void drawFilesList()
         for (int i = start; i < end; ++i) {
             const auto& e = file_entries[i];
             canvas.setCursor(8, 53 + (i - start) * 20);
-            canvas.setTextColor(i == files_cursor ? uiBg() : uiFg(), i == files_cursor ? uiFg() : uiBg());
+            zh::row(canvas,i == files_cursor,uiFg(),uiBg());
             std::string label = e.name;
             if (i == files_cursor) label = marqueeText(label, 12);
             zh::fmt(canvas, "%c%c%s", i == files_cursor ? '>' : ' ', e.is_dir ? '/' : ' ', label.c_str());
@@ -5948,7 +6038,7 @@ void drawFilesList()
     canvas.setTextSize(1);
     canvas.setTextColor(uiDim(), uiBg());
     canvas.setCursor(8, zh::footerY);
-    zh::line(canvas, "回车 打开   退格 删除   2 测试");
+    zh::line(canvas, file_entries.empty() ? "GO 返回" : "回车 打开  退格 删除  2 建测试文件");
     canvas.pushSprite(0, 0);
 }
 
@@ -5959,22 +6049,24 @@ void drawFilesDeleteConfirm()
     canvas.setTextSize(2);
     canvas.setTextColor(uiAccent(), uiBg());
     canvas.setCursor(8, 8);
-    zh::line(canvas, "确认删除？");
+    zh::line(canvas, "删除文件？");
     canvas.setTextColor(uiFg(), uiBg());
     canvas.setCursor(8, 42);
     zh::line(canvas, pending_delete_name.c_str());
     canvas.setTextSize(1);
     canvas.setTextColor(uiDim(), uiBg());
     struct stat st = {};
-    canvas.setCursor(8, 70);
+    canvas.setCursor(8, 64);
     if (!pending_delete_path.empty() && stat(pending_delete_path.c_str(), &st) == 0) {
         zh::fmt(canvas, "大小 %s", formatBytes(static_cast<uint64_t>(st.st_size)).c_str());
     } else {
         zh::line(canvas, "大小 未知");
     }
-    canvas.setCursor(8, 84);
+    canvas.setCursor(8, 80);
     std::string rel = filesDisplayPath(pending_delete_path);
     zh::fmt(canvas, "路径 %s", rel.c_str());
+    canvas.setCursor(8,zh::statusY);
+    zh::line(canvas,"删除后不可恢复");
     canvas.setCursor(8, zh::footerY);
     zh::line(canvas, "回车 删除   GO 保留");
     canvas.pushSprite(0, 0);
@@ -6001,11 +6093,11 @@ void drawFilesInfo()
     zh::fmt(canvas, "路径 %s", rel.c_str());
     canvas.setTextColor(uiDim(), uiBg());
     canvas.setCursor(8, zh::statusY);
-    if (file_info_entry.is_dir) zh::line(canvas, "回车 打开文件夹");
+    if (file_info_entry.is_dir) zh::line(canvas, "文件夹");
     else if (isSupportedOpenFile(file_info_entry)) zh::line(canvas, "支持此文件类型");
     else zh::line(canvas, "仅可存储，暂不支持打开");
     canvas.setCursor(8, zh::footerY);
-    zh::line(canvas, "回车或返回键 回到文件");
+    zh::line(canvas, "回车或 GO 返回文件列表");
     canvas.pushSprite(0, 0);
 }
 
@@ -6105,7 +6197,7 @@ void drawSettings()
             (settings_cast_edit_host && i == 4) ||
             (!settings_cast_edit_host && i == 5));
         const bool sel = i == settings_cursor;
-        canvas.setTextColor(sel ? uiBg() : uiFg(), sel ? uiFg() : uiBg());
+        zh::row(canvas,sel,uiFg(),uiBg());
         if (i == 0) zh::fmt(canvas, "%c 主题 %s", sel ? '>' : ' ', zh::label(themeName()));
         else if (i == 1) zh::fmt(canvas, "%c 声音 %s", sel ? '>' : ' ', zh::label(soundName()));
         else if (i == 2) zh::fmt(canvas, "%c 熄屏 %s", sel ? '>' : ' ', zh::label(timeoutName()));
@@ -6150,7 +6242,7 @@ void drawSettings()
     else zh::fmt(canvas, "电量 -- V%d 密码 %s", battery_last_mv, connection_ap_password[0]?connection_ap_password:"--");
     canvas.setCursor(8, zh::footerY);
     if (settings_cast_editing) zh::line(canvas, "回车 保存   退格 删除   GO 返回");
-    else zh::line(canvas, "回车 打开或切换   GO 返回");
+    else zh::line(canvas, settings_cursor<4 ? "左右 切换   GO 返回" : "回车 打开   GO 返回");
     canvas.pushSprite(0, 0);
 }
 
@@ -7576,11 +7668,8 @@ bool ensureConnectionStack(char* err, size_t err_len)
 {
     if (connection_stack_ready) return true;
 
+    // Never erase user configuration to recover an optional transfer service.
     esp_err_t rc = nvs_flash_init();
-    if (rc == ESP_ERR_NVS_NO_FREE_PAGES || rc == ESP_ERR_NVS_NEW_VERSION_FOUND) {
-        nvs_flash_erase();
-        rc = nvs_flash_init();
-    }
     if (rc != ESP_OK) {
         snprintf(err, err_len, "nvs %s", esp_err_to_name(rc));
         return false;
@@ -7597,7 +7686,7 @@ bool ensureConnectionStack(char* err, size_t err_len)
         return false;
     }
 
-    connection_ap_netif = esp_netif_create_default_wifi_ap();
+    if (!connection_ap_netif) connection_ap_netif = esp_netif_create_default_wifi_ap();
     if (!connection_ap_netif) {
         snprintf(err, err_len, "ap netif");
         return false;
@@ -7637,9 +7726,8 @@ bool startConnectionHttp(char* err, size_t err_len)
         esp_err_t reg_rc = httpd_register_uri_handler(connection_httpd, &route);
         if (reg_rc != ESP_OK) {
             snprintf(err, err_len, "route %s %s", uri, esp_err_to_name(reg_rc));
-            httpd_stop(connection_httpd);
-            connection_httpd = nullptr;
-            connection_http_on = false;
+            if (httpd_stop(connection_httpd)==ESP_OK) connection_httpd = nullptr;
+            connection_http_on = connection_httpd != nullptr;
             return false;
         }
         return true;
@@ -7672,12 +7760,20 @@ bool startConnectionHttp(char* err, size_t err_len)
 
 bool startConnections(char* err, size_t err_len)
 {
+    if (transfer_stop_required) {
+        snprintf(err,err_len,"stop first");
+        return false;
+    }
     if (connection_wifi_on && connection_http_on) return true;
+    if (connection_wifi_on || connection_httpd) {
+        snprintf(err, err_len, "stop first");
+        return false;
+    }
+    if (!ensureConnectionStack(err, err_len)) return false;
     // Mount SD before Wi-Fi starts. SD operations from HTTP handlers are then
     // less likely to be the first mount attempt from the HTTP server task.
     initSd();
     initVoiceStorage();
-    if (!ensureConnectionStack(err, err_len)) return false;
     if (!connection_upload_mutex) connection_upload_mutex = xSemaphoreCreateMutex();
     if (!connection_upload_complete) connection_upload_complete = xSemaphoreCreateBinary();
     if (!connection_upload_mutex || !connection_upload_complete) {
@@ -7716,7 +7812,11 @@ bool startConnections(char* err, size_t err_len)
         return false;
     }
     connection_wifi_on = true;
-    if (!startConnectionHttp(err, err_len)) return false;
+    if (!startConnectionHttp(err, err_len)) {
+        if (esp_wifi_stop()==ESP_OK) connection_wifi_on=false;
+        transfer_stop_required=connection_wifi_on || connection_http_on;
+        return false;
+    }
     setConnectionStatus("started", "none");
     return true;
 }
@@ -7734,16 +7834,19 @@ void stopConnections()
         xSemaphoreGive(connection_upload_mutex);
     }
     if (connection_httpd) {
-        httpd_stop(connection_httpd);
-        connection_httpd = nullptr;
+        if (httpd_stop(connection_httpd)==ESP_OK) connection_httpd=nullptr;
     }
-    connection_http_on = false;
-    if (connection_wifi_on) {
-        esp_wifi_stop();
+    connection_http_on=connection_httpd!=nullptr;
+    if (connection_wifi_on && esp_wifi_stop()==ESP_OK) connection_wifi_on=false;
+    transfer_stop_required=connection_wifi_on || connection_http_on;
+    if (transfer_stop_required) {
+        setConnectionStatus("stop","stop failed");
+        return;
     }
-    connection_wifi_on = false;
     setConnectionStatus("stopped", "none");
 }
+
+#include "voice_radio.inc"
 
 void drawConnections()
 {
@@ -7752,6 +7855,18 @@ void drawConnections()
     canvas.setTextSize(2);
     canvas.setTextColor(uiFg(), uiBg());
     canvas.setCursor(8, 4);
+    if (transfer_stop_required || connection_wifi_on != connection_http_on) {
+        zh::line(canvas,"传输异常");
+        canvas.setCursor(8,36);
+        zh::line(canvas,"服务未完全关闭");
+        canvas.setTextSize(1);
+        canvas.setCursor(8,70);
+        zh::line(canvas,"请按 GO 再次停止");
+        canvas.setCursor(8,zh::footerY);
+        zh::line(canvas,"GO 停止");
+        canvas.pushSprite(0,0);
+        return;
+    }
     if (connection_wifi_on || connection_http_on) {
         zh::line(canvas, "传输");
         canvas.setTextColor(uiAccent(), uiBg());
@@ -7794,18 +7909,24 @@ void drawConnections()
     zh::line(canvas, "热点已关闭");
     canvas.setTextColor(uiFg(), uiBg());
     canvas.setCursor(8, 47);
-    zh::line(canvas, "回车 启动");
-    canvas.setCursor(8, 68);
-    zh::line(canvas, "浏览和下载文件");
-        canvas.setTextSize(1);
-        canvas.setTextColor(uiDim(), uiBg());
-        canvas.setCursor(8, 87);
-        zh::line(canvas, "暂存上传 v3");
-        canvas.setCursor(111, 87);
-        zh::line(canvas, "CAST API 已就绪");
-        canvas.setCursor(8, zh::footerY);
-        zh::line(canvas, "回车 启动   GO 返回");
-        canvas.pushSprite(0, 0);
+    canvas.setTextSize(1);
+    if (!strncmp(connection_last_error,"nvs ",4)) {
+        zh::line(canvas,"设置区异常，传输未启动");
+        canvas.setCursor(8,65);
+        zh::line(canvas,"未擦除原有设置");
+        canvas.setCursor(8,86);
+        zh::line(canvas,connection_last_error+4);
+    } else {
+        zh::line(canvas,"仅手动开启设备热点");
+        canvas.setCursor(8,65);
+        zh::line(canvas,"浏览、下载或上传文件");
+        canvas.setCursor(8,86);
+        canvas.setTextColor(uiDim(),uiBg());
+        zh::line(canvas,!strcmp(connection_last_error,"none") ? "等待手动启动" : "启动失败，请检查设备");
+    }
+    canvas.setCursor(8, zh::footerY);
+    zh::line(canvas, "回车 启动热点   GO 返回");
+    canvas.pushSprite(0, 0);
 }
 
 void drawGnssLab()
@@ -7902,6 +8023,26 @@ void drawMessage()
     canvas.setCursor(8, 10);
     zh::line(canvas, zh::label(message_title.c_str()));
     canvas.setTextSize(2);
+    if (message_title=="Question saved") {
+        const size_t split=message_body.find('\n');
+        const size_t end=message_body.find('\n',split+1);
+        canvas.setCursor(8,36);
+        zh::line(canvas,message_body.substr(0,split).c_str());
+        canvas.setTextSize(1);
+        canvas.setTextColor(uiAccent(),uiBg());
+        canvas.setCursor(8,61);
+        auto duration=split==std::string::npos ? std::string() : message_body.substr(split+1,end-split-1);
+        if (duration.size()>=4 && duration.compare(duration.size()-4,4," sec")==0)
+            duration.replace(duration.size()-4,4," 秒");
+        zh::fmt(canvas,"%s    16 kHz",duration.c_str());
+        canvas.setCursor(8,88);
+        zh::line(canvas,"1 单次热点   2 家庭网络");
+        canvas.setTextColor(uiDim(),uiBg());
+        canvas.setCursor(8,zh::footerY);
+        zh::line(canvas,"仅本条录音   GO 返回");
+        canvas.pushSprite(0,0);
+        return;
+    }
     int y = 36;
     size_t pos = 0;
     while (pos <= message_body.size() && y <= 86) {
@@ -7919,7 +8060,7 @@ void drawMessage()
         }
         const bool filename = message_title=="BAD MP3" && pos==0 && nl!=std::string::npos;
         const auto shown = literal || filename ? line : zh::status(line);
-        zh::line(canvas,shown.c_str());
+        zh::line(canvas,shown.c_str(),232,zh::width(shown.c_str(),16)>224 ? 12 : 16);
         if (nl == std::string::npos) break;
         pos = nl + 1;
         y += 24;
@@ -7964,13 +8105,18 @@ void drawIfDirty()
         if (video::clips.empty()) { canvas.setCursor(6,40); zh::line(canvas, video::folderTitle.empty() ? "请用 Companion 同步视频" : "播放列表为空"); }
         for (int i=start; i<int(video::clips.size()) && i<start+5; ++i) {
             canvas.setCursor(8,29+16*(i-start));
-            canvas.setTextColor(i==video::selected?uiBg():uiFg(),i==video::selected?uiFg():uiBg());
+            zh::row(canvas,i==video::selected,uiFg(),uiBg(),12,2);
             zh::fmt(canvas, "%c %s%s",i==video::selected?'>':' ',video::clips[i].folder ? "[+] " : "",video::clips[i].title.c_str());
         }
         canvas.setCursor(8,zh::footerY);
         canvas.setTextColor(uiDim(),uiBg());
-        zh::line(canvas, *video::status?zh::label(video::status):"回车 播放/暂停   D 统计   GO 返回");
+        zh::line(canvas, *video::status ? zh::label(video::status) : video::clips.empty() ? "GO 返回" : "上下 选择   回车 打开   GO 返回");
         canvas.pushSprite(0,0);
+    }
+    else if (screen==Screen::Launcher && dailyHome) {
+        int level=batteryPercent();
+        daily::draw(canvas,pocketBoard,pocketLoaded,clockSet,elapsedClockSeconds(),level,
+                    battery_charge_likely,power_save,uiFg(),uiBg(),uiAccent(),uiDim());
     }
     else if (screen == Screen::Launcher) drawLauncher();
     else if (screen == Screen::Dashboard) drawDashboard();
@@ -7980,6 +8126,7 @@ void drawIfDirty()
     else if (screen == Screen::ReaderList) drawReaderList();
     else if (screen == Screen::ReaderView) drawReaderView();
     else if (screen == Screen::ReaderSpeed) drawReaderSpeed();
+    else if (screen == Screen::PocketLog) drawPocketLog();
     else if (screen == Screen::NotesList) drawNotesList();
     else if (screen == Screen::NotesView) drawNotesView();
     else if (screen == Screen::NotesEdit) drawNotesEdit();
@@ -8000,6 +8147,7 @@ void drawIfDirty()
     else if (screen == Screen::HabitsEdit) drawHabitsEdit();
     else if (screen == Screen::HabitsDisableConfirm) drawHabitsDisableConfirm();
     else if (screen == Screen::Settings) drawSettings();
+    else if (screen == Screen::VoiceLink) question::draw();
     else if (screen == Screen::Connections) drawConnections();
     else if (screen == Screen::InboxList) drawInboxList();
     else if (screen == Screen::InboxDetail) drawInboxDetail();
@@ -8051,10 +8199,19 @@ void updatePower()
 {
     const uint32_t now = M5.millis();
     const bool was_charging = battery_charge_likely;
-    batteryPercent();
+    const bool home=screen==Screen::Launcher && dailyHome;
+    const int level=batteryPercent();
+    if (home && !display_off) {
+        static int previous=-2;
+        static uint32_t minute=UINT32_MAX;
+        const uint32_t current=clockSet?elapsedClockSeconds()/60:0;
+        if (level!=previous || current!=minute) {
+            previous=level;minute=current;dirty=true;
+        }
+    }
     static uint32_t last_charge_frame_ms = 0;
     if (was_charging != battery_charge_likely ||
-        (battery_charge_likely && now - last_charge_frame_ms >= 500)) {
+        (!home && battery_charge_likely && now - last_charge_frame_ms >= 500)) {
         last_charge_frame_ms = now;
         dirty = true;
     }
@@ -8092,6 +8249,9 @@ void updatePower()
         M5.Display.setBrightness(0);
         display_off = true;
         display_dim = false;
+    } else if (home && !display_dim && !display_off && idle>idle_off/2) {
+        M5.Display.setBrightness(15);
+        display_dim=true;
     }
 }
 
@@ -8126,21 +8286,26 @@ bool handleOneButtonCapture(KeyEvent ev)
     if (screen != Screen::Launcher) return false;
     char c = shortcutChar(ev);
     if (!c) return false;
-    if (c == 'r') {
+    if (c=='q' || c=='t') {
+        pocketBoard.open(c=='q'?pocket::Quick:pocket::Today);
+        pocketRequest=!pocketLoaded && !pocketBoard.unsaved;
+        screen=Screen::PocketLog;
+        blockInput(200);dirty=true;return true;
+    }
+    if (c == 'r' || c == 'v') {
         last_resume_target = ResumeTarget::Recorder;
         std::string err;
-        if (!startRecording(&err)) {
+        if (!startRecording(&err, c == 'v')) {
             showMessage("Record failed", err.empty() ? "start" : err);
         }
         blockInput(350);
         dirty = true;
         return true;
     }
+    if (c == 'h') {question::homeMenu();return true;}
     if (c == 'n') {
         last_resume_target = ResumeTarget::Notes;
-        note_input.clear();
-        note_edit_existing = false;
-        screen = Screen::NotesEdit;
+        beginQuickNote();
         blockInput(300);
         dirty = true;
         return true;
@@ -8272,8 +8437,22 @@ void handleKey(KeyEvent ev)
         else if (shortcutChar(ev) == 'd') video::toggleStats();
         return;
     }
+    if (screen==Screen::VoiceLink) {
+        if (!ev.name || !*ev.name) return;
+        last_input_ms=M5.millis();
+        if (display_off || display_dim) {wakeDisplay();return;}
+        question::input(ev.key,ev.name);return;
+    }
+    if (screen==Screen::PocketLog) {
+        if (!ev.name || !*ev.name) return;
+        last_input_ms=M5.millis();
+        if (display_off || display_dim) {wakeDisplay();return;}
+        if (pocketBoard.key(ev.name)) {screen=Screen::Launcher;blockInput(200);}
+        dirty=true;return;
+    }
     const bool has_shortcut_char = shortcutChar(ev) != 0;
-    if (ev.key == Key::None && !has_shortcut_char) return;
+    const bool note_tab=screen==Screen::NotesEdit && ev.name && !strcmp(ev.name,"tab");
+    if (ev.key == Key::None && !has_shortcut_char && !note_tab) return;
     if (ev.key == Key::None &&
         screen != Screen::NotesEdit &&
         screen != Screen::HabitsEdit &&
@@ -8308,6 +8487,15 @@ void handleKey(KeyEvent ev)
     if (handleOneButtonCapture(ev)) return;
 
     if (screen == Screen::Launcher) {
+        const char shortcut=shortcutChar(ev);
+        if (shortcut=='c') {openLauncherApp(4);dirty=true;return;}
+        if (ev.key==Key::Back || ev.key==Key::Left) {
+            dailyHome=true;dirty=true;return;
+        }
+        if (shortcut=='a' || (dailyHome && (ev.key==Key::Ok || ev.key==Key::Right))) {
+            dailyHome=false;dirty=true;return;
+        }
+        if (ev.key==Key::Up || ev.key==Key::Down) dailyHome=false;
         if (ev.key == Key::Up) { launcher_index = (launcher_index + LAUNCHER_APP_COUNT - 1) % LAUNCHER_APP_COUNT; pulseUi(); }
         else if (ev.key == Key::Down) { launcher_index = (launcher_index + 1) % LAUNCHER_APP_COUNT; pulseUi(); }
         else if (ev.key == Key::Home) { launcher_index = 0; scanMusic(); screen = Screen::MusicList; pulseUi(); }
@@ -8638,16 +8826,12 @@ void handleKey(KeyEvent ev)
         else if (ev.key == Key::Left) notes_cursor = std::max(0, notes_cursor - 4);
         else if (ev.key == Key::Right) notes_cursor = std::min(total - 1, notes_cursor + 4);
         else if (ev.key == Key::One) {
-            note_input.clear();
-            note_edit_existing = false;
-            screen = Screen::NotesEdit;
+            beginQuickNote();
             blockInput(300);
         }
         else if (ev.key == Key::Ok) {
             if (notes_cursor == 0) {
-                note_input.clear();
-                note_edit_existing = false;
-                screen = Screen::NotesEdit;
+                beginQuickNote();
                 blockInput(300);
             } else {
                 std::string err;
@@ -8680,6 +8864,7 @@ void handleKey(KeyEvent ev)
         else if (ev.key == Key::One) {
             std::string err;
             if (note_origin != Screen::FilesList && loadRawNoteForEdit(&err)) {
+                ime = {};
                 screen = Screen::NotesEdit;
                 blockInput(300);
             } else {
@@ -8695,9 +8880,16 @@ void handleKey(KeyEvent ev)
     }
 
     if (screen == Screen::NotesEdit) {
+        if (ime.key(ev.name,note_input)) { dirty=true; return; }
         if (ev.key == Key::Ok) {
             if (note_input.empty()) {
+                if (!note_edit_existing) ram_draft.clear();
+                note_edit_existing=false;
                 screen = Screen::NotesList;
+            } else if (!sd_ready && !note_edit_existing) {
+                ram_draft=note_input;
+                notes_cursor=0;
+                screen=Screen::NotesList;
             } else {
                 std::string name;
                 std::string err;
@@ -8708,21 +8900,17 @@ void handleKey(KeyEvent ev)
                 } else {
                     showMessage("Save failed", err.empty() ? "write" : err, MessageReturn::RetryNote);
                 }
-                if (ok) note_edit_existing = false;
+                if (ok) {
+                    if (!note_edit_existing) ram_draft.clear();
+                    note_edit_existing = false;
+                }
             }
             blockInput(400);
-        } else if (ev.key == Key::Backspace) {
-            if (!note_input.empty()) note_input.pop_back();
         } else if (ev.key == Key::Home || ev.key == Key::Back) {
             note_input.clear();
             note_edit_existing = false;
             screen = Screen::NotesList;
             blockInput(250);
-        } else if (ev.key == Key::None && ev.name && ev.name[0] && !ev.name[1]) {
-            char c = ev.name[0];
-            if (static_cast<unsigned char>(c) >= 32 && static_cast<unsigned char>(c) <= 126 && note_input.size() < 512) {
-                note_input.push_back(c);
-            }
         }
         dirty = true;
         return;
@@ -8813,6 +9001,7 @@ void handleKey(KeyEvent ev)
     }
 
     if (screen == Screen::RecorderRecording) {
+        if (question::quickStop(ev)) return;
         if (ev.key == Key::Ok || ev.key == Key::Home || ev.key == Key::Back) stopRecording(true);
         dirty = true;
         return;
@@ -8899,12 +9088,12 @@ void handleKey(KeyEvent ev)
             }
         } else if (ev.key == Key::Up) {
             int step = timeFieldStepSeconds();
-            if (time_mode == TimeMode::Clock) { clock_seconds = (elapsedClockSeconds() + step) % 86400; clock_base_ms = M5.millis(); }
+            if (time_mode == TimeMode::Clock) { clockSet=true; clock_seconds = (elapsedClockSeconds() + step) % 86400; clock_base_ms = M5.millis(); }
             else if (time_mode == TimeMode::Timer && !timer_running) { timer_seconds = std::min(23 * 3600 + 59 * 60 + 59, timer_seconds + 60); timer_remaining_ms = timer_seconds * 1000UL; timer_done = false; }
             else if (time_mode == TimeMode::Alarm) { alarm_seconds = (alarm_seconds + step) % 86400; alarm_ringing = false; }
         } else if (ev.key == Key::Down) {
             int step = timeFieldStepSeconds();
-            if (time_mode == TimeMode::Clock) { clock_seconds = (elapsedClockSeconds() + 86400 - step) % 86400; clock_base_ms = M5.millis(); }
+            if (time_mode == TimeMode::Clock) { clockSet=true; clock_seconds = (elapsedClockSeconds() + 86400 - step) % 86400; clock_base_ms = M5.millis(); }
             else if (time_mode == TimeMode::Timer && !timer_running) { timer_seconds = std::max(1, timer_seconds - 60); timer_remaining_ms = timer_seconds * 1000UL; timer_done = false; }
             else if (time_mode == TimeMode::Alarm) { alarm_seconds = (alarm_seconds + 86400 - step) % 86400; alarm_ringing = false; }
         } else if (ev.key == Key::Home || ev.key == Key::Back) {
@@ -9234,7 +9423,7 @@ void handleKey(KeyEvent ev)
 
     if (screen == Screen::Connections) {
         if (ev.key == Key::Ok) {
-            if (!connection_wifi_on || !connection_http_on) {
+            if (!connection_wifi_on && !connection_http_on) {
                 char err[64] = {};
                 if (!startConnections(err, sizeof(err))) {
                     setConnectionStatus("start", err[0] ? err : "failed");
@@ -9243,7 +9432,7 @@ void handleKey(KeyEvent ev)
             blockInput(400);
         } else if (ev.key == Key::Home || ev.key == Key::Back) {
             if (connection_wifi_on || connection_http_on) stopConnections();
-            screen = Screen::Launcher;
+            if (!connection_wifi_on && !connection_http_on) screen = Screen::Launcher;
             blockInput(250);
         }
         dirty = true;
@@ -9303,6 +9492,8 @@ void handleKey(KeyEvent ev)
 
     if (screen == Screen::Message) {
         if (M5.millis() < message_hold_until_ms) return;
+        if (message_title=="Question saved" && ev.key==Key::Two && !strcmp(ev.name,"2")) {question::begin(true);return;}
+        if (message_title=="Question saved" && ev.key==Key::One) {question::begin();return;}
         if (ev.key == Key::Home || ev.key == Key::Back || ev.key == Key::Ok) {
             const MessageReturn target = message_return;
             message_return = MessageReturn::Launcher;
@@ -9356,6 +9547,7 @@ extern "C" void app_main(void)
         processPersistence();
         processConnectionUploadOps();
         processConnectionTimeSync();
+        question::tick();
         uint32_t now = M5.millis();
         if (screen == Screen::GnssLab || screen == Screen::Running || journey.active()) {
             gnss.poll(now);

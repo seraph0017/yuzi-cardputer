@@ -1,3 +1,11 @@
+# 鱼籽复验
+
+在仓库根运行 sh tools/check_host.sh。语音开发环境另跑 python3 -B tools/yuzi_voice/test_home.py、test_link.py 和 test_voice.py（同目录）；需要 Python 3.12、cryptography、NumPy、C++17 与 mbedTLS 3，示例使用 Homebrew 的 mbedtls@3。跨版本像素对照与部分音频脚本需要原开发仓历史及外层夹具。
+
+真机按[路线](ROADMAP.md)先检查重登、改址发现，再检查 V→2 取消、文本确认、问答、草稿编辑、放弃、重启重读及 R 回放；不使用私人素材。以下为上游测试清单。
+
+---
+
 # ABVx Smoke Test
 
 Use this checklist after flashing a release checkpoint.

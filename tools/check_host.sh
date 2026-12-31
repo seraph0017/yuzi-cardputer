@@ -6,6 +6,8 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 c++ -std=c++17 -Wall -Wextra -Werror -I main tests/reader_catalog_test.cpp -o "$work/reader_catalog"
 "$work/reader_catalog"
+c++ -std=c++17 -Wall -Wextra -Werror -I main tests/home_scan_test.cpp -o "$work/home_scan"
+"$work/home_scan"
 for test in persistence inbox_recovery; do
   c++ -std=c++17 -Wall -Wextra -Werror -I main "tests/${test}_test.cpp" main/persistence.cpp -o "$work/$test"
   "$work/$test"
@@ -29,6 +31,12 @@ c++ -std=c++17 -Wall -Wextra -Werror -I main tests/plaud_session_test.cpp main/p
 c++ -std=c++17 -Wall -Wextra -Werror -I tests/render_stub -I main tests/plaud_app_test.cpp main/plaud_app.cpp main/plaud_session.cpp main/persistence.cpp -o "$work/plaud_app"
 "$work/plaud_app"
 
+c++ -std=c++17 -Wall -Wextra -Werror -I main tests/voice_link_test.cpp -o "$work/voice_link"
+"$work/voice_link"
+c++ -std=c++17 -Wall -Wextra -Werror -I main tests/zh_input_test.cpp -o "$work/zh_input"
+"$work/zh_input"
+c++ -std=c++17 -Wall -Wextra -Werror -I main tests/pocket_log_test.cpp main/pocket_log.cpp -o "$work/pocket_log"
+"$work/pocket_log" "$work"
 c++ -std=c++17 -Wall -Wextra -Werror -I main tests/storage_rc5_test.cpp main/note_store.cpp main/reader_state.cpp main/persistence.cpp -o "$work/storage"
 "$work/storage" "$work"
 

@@ -32,12 +32,16 @@ assert "Large upload remains disabled" not in audit
 assert "Direct upload is limited" not in audit
 assert "one direct upload" not in audit
 
-readme = read("README.md")
+# This export preserves the original README separately, not upstream automation.
+yuzi = read("README.md")
+for page in ("PROJECT_STATUS", "HARDWARE_ACCEPTANCE", "DATA_SAFETY", "ROADMAP", "YUZI-VOICE"):
+    assert f"docs/{page}.md" in yuzi and read(f"docs/{page}.md").strip()
+readme = read("README.upstream.md")
 assert "release candidate" in readme
 assert "MIT License" in readme
 assert "TONFELD setup guide" in readme
 assert "markoblogo/YTMamp" not in readme
-assert "repository: markoblogo/TONFELD" in read(".github/workflows/checks.yml")
+assert not (ROOT / ".github/workflows/checks.yml").exists(), "do not export upstream automation"
 assert "X-YTMAMP-Token" in read("docs/TONFELD.md")
 
 docs_index = read("docs/README.md")

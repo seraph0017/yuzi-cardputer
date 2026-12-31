@@ -1,3 +1,12 @@
+# 鱼籽 ADV · 2026-12-31
+
+- P6.4.1 b094605：双份备份一致，单次应用更新后整片读回，应用范围外数据不变；启动检查及首次家庭语音配对、转写、确认与回答回屏通过。未据此认定所有扫描、SD、人声回放和续航场景通过。
+- P6.5 b92d4c1：Mac 用户登录项已加载，单实例运行并绑定 UDP 8766；未重登。ADV 未刷，换地址发现、快捷发送和分类落盘未实机验收。
+
+以下为上游记录。
+
+---
+
 # Hardware acceptance: current candidate and history
 
 Status: **OPEN**. Host tests and compilation do not close this gate.

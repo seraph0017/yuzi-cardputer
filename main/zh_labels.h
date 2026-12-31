@@ -27,6 +27,7 @@ inline const char* label(const char* key) {
         {"PCM audio","PCM 音频"},{"UNSUPPORTED","不支持"},{"NO SD","未插 SD 卡"},{"EMPTY","空目录"},
         {"VIRTUAL","虚拟目录"},{"FAT OK","已挂载"},{"QUEUED","等待保存"},{"SAVED","已保存"},
         {"BAD MP3","音乐文件异常"},{"Playback stopped","播放已停止"},{"Record failed","录音失败"},
+        {"Question saved","提问已保存"},{"question too short","不足半秒，请重新录音"},
         {"Record saved","录音已保存"},{"Play failed","播放失败"},{"Read failed","读取失败"},
         {"Note failed","笔记打开失败"},{"Edit failed","编辑失败"},{"Note saved","笔记已保存"},
         {"Save failed","保存失败"},{"Note deleted","笔记已删除"},{"Delete failed","删除失败"},

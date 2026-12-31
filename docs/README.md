@@ -1,3 +1,13 @@
+# 鱼籽文档导航
+
+[项目入口](../README.md) · [现状](PROJECT_STATUS.md) · [路线](ROADMAP.md) · [验收](HARDWARE_ACCEPTANCE.md) · [数据安全](DATA_SAFETY.md)
+
+[首页](YUZI-DAILY.md) · [中文输入](YUZI-ZH.md) · [速记待办](YUZI-POCKET.md) · [收件](YUZI-BRIDGE.md) · [语音](YUZI-VOICE.md)
+
+下方英文索引保留原项目版本信息，勿将其发布流程当作鱼籽更新指令。
+
+---
+
 # Documentation index
 
 | Document | Status | Use |

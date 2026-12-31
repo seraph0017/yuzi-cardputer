@@ -55,10 +55,14 @@ struct Surface {
 struct {uint32_t millis() const {return 3600;}} M5;
 int launcher_index=3,settings_cursor=1,recorder_cursor=0,notes_cursor=0;
 constexpr int LAUNCHER_APP_COUNT=15,REC_RECORD_SECONDS=20;
+std::string ram_draft;
+bool sd_ready=false;
 bool battery_charge_likely=false,display_off=false;
 int batteryPercent(){return 86;} int battery_last_mv=4020;
 bool settings_cast_editing=false,settings_cast_edit_host=false,power_save=false;
 std::string settings_cast_edit_buffer;
+bool transfer_stop_required=false;
+const char* connection_last_error="none";
 const char *cast_host="demo.local",*connection_ap_password="",*cast_last_error="-",*cast_last_path="/demo";
 unsigned cast_port=8080,cast_last_code=200;
 bool sdUsage(uint64_t*,uint64_t*){return false;}
@@ -70,10 +74,12 @@ std::string pending_delete_name=recordings[0],active_recording_name=recordings[1
 std::string recordingMetaLine(const std::string&){return "WAV  3s  12044B";}
 std::string message_title="Record failed",message_body="mic timeout";
 bool rec_save_pending=false,rec_write_error=false;
+inline constexpr unsigned QUESTION_RATE=16000;
+unsigned rec_record_sample_rate=4000;
 unsigned rec_requested_seconds=20,rec_target_seconds=20,rec_save_due_ms=4000,rec_started_ms=600;
 unsigned rec_samples_written=12000,rec_mic_chunks=12,rec_last_take=1024;
 std::vector<int16_t> pcm_chunk(224);
-uint32_t recSecondsMsFromSamples(uint32_t n){return n/4;}
+uint32_t recSecondsMsFromSamples(uint32_t n){return n*1000u/rec_record_sample_rate;}
 '''
 for enum in ['ThemeMode','SoundMode','TimeoutMode','ResumeTarget']:
     code+=re.search('^enum class '+enum+'.*',s,re.M)[0]+'\n'
@@ -94,6 +100,30 @@ int main(){
  const char* broken[]={"\xc0\x80","\xe4\xb8","\xed\xa0\x80","\xf4\x90\x80\x80","\x80"};
  for(auto q:broken)assert(zh::next(q)==0xfffd);
  const char* u="鱼籽🚀";assert(zh::next(u)==0x9c7c && zh::next(u)==0x7c7d && zh::next(u)==0x1f680 && !*u);
+ // Check every Han glyph in both polarities: preserve ink and 1px counters.
+ for(int n:{12,16})for(bool inverse:{false,true}){
+    const uint16_t fg=inverse?0:0xffff,bg=inverse?0xffff:0;
+    int added=0,ink=0;
+    for(unsigned id=95;id<sizeof(zhfont::codes)/2;++id){
+        unsigned cp=zhfont::codes[id];
+        char text[]={char(224|(cp>>12)),char(128|((cp>>6)&63)),char(128|(cp&63)),0};
+        const auto* rows=n==12?zhfont::rows12[id]:zhfont::rows16[id];
+        canvas.fillRect(0,0,18,18,0xf800);
+        canvas.setCursor(1,1);canvas.setTextColor(fg,bg);
+        zh::line(canvas,text,1+n,n);
+        assert(canvas.x==1+n);
+        for(int y=-1;y<=n;y++)for(int x=-1;x<=n;x++){
+            auto pixel=canvas.pixels[y+1][x+1];
+            if(x<0||y<0||x==n||y==n){assert(pixel==0xf800);continue;}
+            if(rows[y]&(1u<<x)){assert(pixel==fg);++ink;continue;}
+            if(x==n-1 || y==n-1 || ((rows[y]<<1)&(rows[y]>>1)&(1u<<x))
+               || (y>0 && (rows[y-1]&rows[y+1]&(1u<<x)))) assert(pixel==bg);
+            if(pixel!=bg){assert(pixel!=fg);++added;}
+        }
+    }
+    assert(added>ink/5);
+    printf("PASS stroke coverage %d px: %d solid, %d shaded\n",n,ink,added);
+ }
  for(int i=0;i<15;i++){launcher_index=i;drawLauncher();if(i==3)canvas.save("menu");}
  for(int i=0;i<9;i++){settings_cursor=i;drawSettings();if(i==1)canvas.save("settings");}
  for(int k=0;k<4;k++){theme_mode=ThemeMode(k);drawLauncher();drawSettings();drawRecorderList();}
@@ -112,7 +142,7 @@ int main(){
  for(int x=0;x<240;x++){
     canvas.setCursor(x,113);zh::line(canvas,"鱼籽录音测试0123456789.WAV🚀");assert(canvas.x<=240);
  }
- assert(zh::width("1 测麦  2 测试音  回车 播放/录音",12)<=232);
+ assert(zh::width("回车 回放   退格 删除   GO 返回",12)<=224);
  puts("PASS actual UI functions: 15 launcher positions, 9 settings, 4 themes, no-SD, transfer, messages, capture, delete, notes, edge clipping and UTF-8");
 }
 '''
@@ -129,10 +159,11 @@ for source in [s,(main/'games_app.cpp').read_text(),(main/'plaud_app.cpp').read_
             footers+=1
 assert footers>=20
 print('PASS Chinese literal footers',footers)
+embedded=set((main/'zh_font.h').read_text().split('codes[] = {')[1].split('};')[0].split(','))
 for f in [*main.glob('*.cpp'),*main.glob('*.h')]:
     if f.name=='zh_font.h':continue
     for ch in set(re.findall(r'[\u3000-\u9fff\uff01-\uff60]',f.read_text())):
-        assert str(ord(ch)) in (main/'zh_font.h').read_text().split('codes[] = {')[1].split('};')[0].split(','),ch
+        assert str(ord(ch)) in embedded,ch
 with tempfile.TemporaryDirectory() as d:
     Path(d,'ui.cpp').write_text(code)
     subprocess.run(['c++','-std=c++17','-Wall','-Werror','-I',main,'ui.cpp','-o','ui'],cwd=d,check=True)

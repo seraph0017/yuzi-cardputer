@@ -19,6 +19,10 @@ int main(int argc, char** argv) {
     assert(!note_store::replace(file,"other","bad",nullptr));
     assert(note_store::replace(file,"before","after",nullptr));
     assert(note_store::editable(file,body,nullptr) && body=="after");
+    assert(note_store::replace(file,"after","鱼籽笔记，明天开会。",nullptr));
+    assert(note_store::editable(file,body,nullptr) && body=="鱼籽笔记，明天开会。");
+    assert(!note_store::replace(file,body,"错误\xe4\xb8",nullptr));
+    assert(!note_store::replace(file,body,"a\nb",nullptr));
     reader_catalog::Entry e;
     assert(reader_catalog::parseIndexLine("B0001.TXT|Title|en|Author|" + std::string(64,'a'), &e));
     assert(e.identity.size()==25);

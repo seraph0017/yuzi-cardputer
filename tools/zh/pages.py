@@ -5,7 +5,7 @@ import subprocess,sys,tempfile,re
 here=Path(__file__).resolve().parent
 root=here.parents[1]
 out=Path(sys.argv[1]).resolve()
-old='9e71db36c723e4cea6402ed694c71e9855d6f60f'
+old='b094605eb50e226d2f88ba11a5f9efa7ba56c43a'
 def source(name,prior):
     if prior:return subprocess.check_output(['git','show',old+':main/'+name],cwd=root).decode()
     return (root/'main'/name).read_text()
@@ -18,7 +18,7 @@ def setup(prior,d):
     head=(here/'verify.py').read_text().split("code+=r'''\nint main(){")[0]
     env={'__file__':str(here/'verify.py')}
     exec(head.replace("main=root/'main'","main=Path("+repr(str(d))+")"),env)
-    code=env['code']
+    code=env['code'].replace('void pushSprite(int,int){}','int pushes=0;void pushSprite(int,int){++pushes;}')
     code=code.replace('struct Surface {',r'''
 #include <set>
 #include <sys/stat.h>
@@ -68,15 +68,45 @@ struct Surface {
     src=env['s']
     for kind in ['TimeMode','TimeSetField','SpeedMode']:
         code+=re.search('^enum class '+kind+'.*',src,re.M)[0]+'\n'
+    for header in ('zh_input.h','zh_pinyin.h'):
+        (d/header).write_text(source(header,prior))
+    code+='#include "zh_input.h"\nzhinput::Editor ime;\n'
     code+=(here/'pages_fixture.inc').read_text()
+    for header in ('pocket_view.h','pocket_log.h'):
+        (d/header).write_text(source(header,prior))
+    code+='#include "pocket_view.h"\npocket::Board pocketBoard; bool pocketLoaded=true;\n'
+    code+=env['function']('drawTextEditor')+env['function']('drawPocketLog')
+    (d/'daily_home.h').write_text(source('daily_home.h',prior))
+    code+='#include "daily_home.h"\n'
+    for header in ('voice_view.h','voice_link.h'):
+        (d/header).write_text(source(header,prior))
+    code+='#include "voice_view.h"\n'
+    (d/"home_view.h").write_text(source("home_view.h",prior))
+    code+='#include "home_view.h"\n'
     for name in ('utf8TailByChars','lowerExt','fileTypeLabel','drawDashboard','drawRandomizer','drawInboxList','drawInboxDetail','drawHabitsList','drawHabitsStats','drawHabitsManage','drawHabitsDisableConfirm','drawHabitsEdit','drawMusicList','drawMusicInfo','drawMusicPlaying','drawTextLineSmart','drawNotesView','drawNotesEdit','drawNotesDeleteConfirm','drawRecorderPlaying','drawReaderList','drawReaderView','speedModeName','drawReaderSpeed','drawBigTime','timeFieldName','drawTimeApp','drawFilesList','drawFilesDeleteConfirm','drawFilesInfo','drawGnssLab','drawRunning'):
         code+=env['function'](name)
-    video=src.split('void drawIfDirty()\n{')[1].split('if (screen == Screen::VideoList) {')[1].split('else if (screen == Screen::Launcher)')[0]
+    video=src.split('void drawIfDirty()\n{')[1].split('if (screen == Screen::VideoList) {')[1].split('else if (screen == Screen::Launcher)')[0].split('else if (screen==Screen::Launcher && dailyHome)')[0]
     code+='void drawVideoList(){'+video+'\n'
     game=source('games_app.cpp',prior)
     code+=game[game.index('void text('):game.index('void block(')]
     plaud=source('plaud_app.cpp',prior)
     code+=plaud[plaud.index('void draw('):plaud.rfind('}')]
+    code+=r"""
+#include "mic_matrix.h"
+#include "yuzi_rx_tap.hpp"
+namespace advdin {
+bool before=true,after=false,ready=true;
+bool enabled(){return false;}
+}
+namespace inputcheck {
+using namespace micmatrix;
+Result stats[total];
+yuzi_rx::Snapshot raw[total];
+int idx=0; bool live=true,restored=false;
+const char* status="SPEAK";
+"""
+    start=src.index('void draw() {',src.index('namespace inputcheck {'))
+    code+=src[start:src.index('void drawRecorderList()',start)]
     code+=(here/'pages_cases.inc').read_text()
     return code
 def run(prior):
@@ -85,14 +115,19 @@ def run(prior):
     with tempfile.TemporaryDirectory() as t:
         d=Path(t)
         (d/'test.cpp').write_text(setup(prior,d))
-        subprocess.run(['c++','-std=c++17','-Wall','-Werror','-O1','-DOLD' if prior else '-DYUZI_LAYOUT_TEST','-I',root/'components/M5GFX/src/lgfx/Fonts','test.cpp','-o','test'],cwd=d,check=True)
+        subprocess.run(['c++','-std=c++17','-Wall','-Werror','-O1','-DOLD' if prior else '-DYUZI_LAYOUT_TEST','-I',root/'main','-I',root/'components/M5Unified/src/utility','-I',root/'components/M5GFX/src/lgfx/Fonts','test.cpp','-o','test'],cwd=d,check=True)
         subprocess.run([d/'test'],cwd=folder,check=True)
     for path in folder.glob('*.ppm'):
         with Image.open(path) as im:
             assert im.size==(240,135)
             if not prior:
                 # Inspect actual raster, including pixels outside text-cell metrics.
-                assert im.crop((0,125,240,135)).getbbox() is None,path
+                if path.stem.startswith('daily-'):
+                    from PIL import ImageChops
+                    ink=ImageChops.difference(im,Image.new(im.mode,im.size,im.getpixel((0,0))))
+                    x,y,r,b=ink.getbbox()
+                    assert x>=8 and y>=4 and r<=232 and b<=125,(path,x,y,r,b)
+                else:assert im.crop((0,125,240,135)).getbbox() is None,path
                 if path.stem in ('habits-empty','habits','habits-disabled','home','home8','home15','habits-manage','habits-stats'):
                     assert im.crop((0,108,240,113)).getbbox() is None,path
                     assert im.crop((0,96,240,108)).getbbox(),path
@@ -101,16 +136,50 @@ def run(prior):
         path.unlink()
     return folder
 before=run(True);after=run(False)
+assert {p.name for p in before.glob('*.png')}<={p.name for p in after.glob('*.png')}
+assert len(list(before.glob('wifi-*.png')))==17
+assert len(list(after.glob('wifi-*.png')))==17
+assert len(list(after.glob('link-*.png')))==12
+assert len(list(after.glob('ask-*.png')))==4
+assert len(list(after.glob('bridge-*.png')))==3
+assert len(list(after.glob('ime-*.png')))==9
+for name in ('empty','phrase','page','committed','english','none','card','full'):
+    with Image.open(after/('ime-'+name+'.png')) as im:
+        assert im.crop((8,113,232,125)).getbbox(), 'editor missing footer'
+        if name in ('phrase','page','card'):
+            assert im.crop((18,84,82,100)).getbbox(), 'lost first candidate'
+with Image.open(after/'ime-english.png') as im:
+    assert im.crop((8,46,58,62)).getbbox() and im.getpixel((59,48))!=(0,0,0), 'split time token'
+for name in ('book-long','note-long'):
+    with Image.open(after/(name+'.png')) as title:
+        assert title.crop((154,5,232,17)).getbbox(), 'lost page number'
+for name in ('speed','speed-stream'):
+    with Image.open(after/(name+'.png')) as speed:
+        assert speed.crop((8,96,110,108)).getbbox(), 'lost reading progress'
+for name,y in [('books',30),('notes',30),('settings',43),('voice',26),('files',53),('inbox',44),('video',29)]:
+    with Image.open(after/(name+'.png')) as im:
+        assert im.getpixel((8,y))==im.getpixel((231,y))!=(0,0,0),name
+        assert im.getpixel((7,y))==im.getpixel((232,y))==(0,0,0),name
 def grid(files,cols,scale,name):
     img=Image.new('RGB',(cols*248+8,((len(files)+cols-1)//cols)*143+8),'#242a32')
     for i,path in enumerate(files):
         with Image.open(path) as src:img.paste(src,(8+(i%cols)*248,8+(i//cols)*143))
     img.resize((img.width*scale,img.height*scale),Image.Resampling.NEAREST).save(out/name)
-grid([d/(n+'.png') for n in ('habits-empty','habits','home','home8') for d in (before,after)],2,3,'compare.png')
+grid([d/(n+'.png') for n in ('home','home8','home15') for d in (before,after)],2,3,'compare.png')
 grid([after/(n+'.png') for n in ('home','habits-empty','habits-stats','settings','music-empty','books','notes','voice','recording','timer','files','random','transfer','inbox','fix','plaud','games','video','error','saved')],4,2,'pages.png')
+grid([after/('wifi-'+n+'.png') for n in ('search','scan','unsupported','manual','pinyin','timeout')],2,3,'overview.png')
+grid([after/(n+'.png') for n in ('ask-recording','link-review','link-note','link-task','link-wait','link-answer')],2,3,'voice.png')
 grid(sorted(after.glob('*.png')),5,1,'all.png')
+assert len(list(after.glob('log-*.png')))==15
+grid([after/('wifi-'+n+'.png') for n in ('search','scan','unsupported','manual','pinyin','timeout')],2,3,'overview.png')
+grid([after/(n+'.png') for n in ('ask-recording','link-review','link-note','link-task','link-wait','link-answer')],2,3,'voice.png')
+grid(sorted(after.glob('log-*.png')),3,2,'pocket.png')
+assert len(list(after.glob('daily-*.png')))==11
+grid([after/('wifi-'+n+'.png') for n in ('search','scan','unsupported','manual','pinyin','timeout')],2,3,'overview.png')
+grid([after/(n+'.png') for n in ('ask-recording','link-review','link-note','link-task','link-wait','link-answer')],2,3,'voice.png')
+grid(sorted(after.glob('daily-*.png')),2,2,'daily.png')
 for folder in (before,after):
     im=Image.open(folder/'habits-empty.png')
     rows=[j for j in range(90,135) if im.crop((0,j,240,j+1)).getbbox()]
     print(folder.name,'habits bottom ink',max(rows),'bottom margin',134-max(rows))
-print('PASS',len(list(after.glob('*.png'))),'screens per build; redraw after poisoned frame identical')
+print('PASS',len(list(before.glob('*.png'))),'before',len(list(after.glob('*.png'))),'after; redraw after poisoned frame identical')

@@ -3,7 +3,7 @@ from pathlib import Path
 import subprocess,tempfile,sys
 from PIL import Image,ImageDraw,ImageFont
 root=Path(__file__).resolve().parents[2]
-baseline='9e71db36c723e4cea6402ed694c71e9855d6f60f'
+baseline='b094605eb50e226d2f88ba11a5f9efa7ba56c43a'
 out=Path(sys.argv[1]).resolve()
 out.mkdir(parents=True,exist_ok=True)
 def source(rel,before):
@@ -47,8 +47,8 @@ int main(){
         }
         for(int y=top;y<top+20;y++)for(int x:{8,9,10,11,12,13,226,227,228,229,230,231})
             assert(canvas.pixels[y][x]!=uiBg());
-        assert(zh::width(resumeName(),12)+zh::width("2/S 继续 ",12)<=220);
-        assert(zh::width("回车 打开   D 看板   R/N/M 快捷键",12)<=220);
+        assert(zh::width(resumeName(),12)+zh::width("2/S   左 首页  Q 速记  T 待办",12)<=220);
+        assert(zh::width("回车 打开  R 录音  N 笔记  M 播放",12)<=220);
 #endif
         if(theme==0 && !charging && resume==3){
             snprintf(name,sizeof(name),"%02d",app+1);

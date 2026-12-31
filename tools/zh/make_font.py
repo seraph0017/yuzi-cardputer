@@ -52,6 +52,8 @@ def pixels(buf,d,n):
 def build():
     files=[*root.glob('main/*.cpp'),*root.glob('main/*.h')]
     chars=sorted(set(''.join(re.findall(r'[\u3000-\u9fff\uff01-\uff60]', '\n'.join(p.read_text() for p in files if p.name!='zh_font.h')))))
+    # Retain previously supported characters for existing titles and names.
+    chars=sorted(set(chars).union("丁拉销撤和确快捷寻认操"))
     codes=list(range(32,127))+list(map(ord,chars))
     text=['// Derived from /efont/ (c) 2000-2003 The Electronic Font Open Laboratory.',
           '// License: docs/EFONT-LICENSE.txt. Regenerate with tools/zh/make_font.py.',

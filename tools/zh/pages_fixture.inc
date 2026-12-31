@@ -17,7 +17,7 @@ struct InboxEventView{std::string type,stamp,detail;};
 InboxEventView parseInboxEvent(std::string a){return {"VOICE","12:30",a};}
 std::string note_input,active_note_name="NOTE0001.TXT",active_book_name="BOOK.TXT",reader_stream_status;
 std::vector<std::string>reader_lines,reader_words,reader_stream_lines,books,tracks;
-bool note_edit_existing=false,reader_streaming=false,shuffle_on=false,sd_ready=false;
+bool note_edit_existing=false,reader_streaming=false,shuffle_on=false;
 int reader_scroll=0,reader_stream_file_size=100,reader_stream_offset=20,reader_stream_speed_offset=50;
 int speed_index=0,speed_wpm=300,selected_book=0,book_marquee_started_ms=0;
 bool speed_paused=true;

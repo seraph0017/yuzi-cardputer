@@ -26,12 +26,14 @@ void drawMenu(LGFX_Sprite& c,const Palette& p)
     c.fillScreen(p.background);
     text(c,8,6,"游戏",p.foreground,2,p.background);
     const char* names[]={"方块","纸牌","迷宫"};
-    const char* detail[]={"顺时针旋转设备 / 10 x 20","单张翻牌 / 按序移动","击中三个目标，寻找出口"};
+    const char* detail[]={"顺时针旋转设备","单张翻牌","击中三个目标"};
     for(int i=0;i<3;++i) {
-        int y=25+i*28;
-        if(i==cursor) c.fillRect(5,y,230,26,p.foreground);
-        uint16_t fg=i==cursor?p.background:p.foreground,bg=i==cursor?p.foreground:p.background;
-        text(c,10,y+1,names[i],fg,1,bg);text(c,10,y+14,detail[i],fg,1,bg);
+        const int y=30+i*27;
+        c.setCursor(12,y);
+        zh::row(c,i==cursor,p.foreground,p.background,16,3);
+        zh::line(c,names[i],78,16);
+        c.setCursor(88,y+2);
+        zh::line(c,detail[i],226,12);
     }
     text(c,8,zh::footerY,"方向键 选择   回车 打开   GO 返回",p.dim,1,p.background);
 }

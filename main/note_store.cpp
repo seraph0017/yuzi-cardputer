@@ -1,4 +1,5 @@
 #include "note_store.h"
+#include "zh_input.h"
 #include "persistence.h"
 #include <cstdio>
 #include <unistd.h>
@@ -24,8 +25,7 @@ bool editable(const std::string& path, std::string& body, std::string* err) {
     std::string value(bytes, n);
     if (n > 512 || value.rfind("POCKET_PLAUD_SESSION", 0) == 0)
         return fail(err, "View only");
-    for (unsigned char c : value)
-        if (c < 32 || c > 126) return fail(err, "View only");
+    if (!zhinput::valid(value)) return fail(err, "View only");
     body = value;
     return true;
 }
@@ -33,7 +33,7 @@ bool editable(const std::string& path, std::string& body, std::string* err) {
 bool replace(const std::string& path, const std::string& original, const std::string& body, std::string* err) {
     std::string current;
     if (!editable(path, current, err) || current != original) return fail(err, "Note changed");
-    if (body.empty() || body.size() > 512) return fail(err, "Invalid length");
+    if (body.empty() || body.size() > 512 || !zhinput::valid(body)) return fail(err, "Invalid length");
     const auto temp = path + ".NEW";
     FILE* f = fopen(temp.c_str(), "wb");
     if (!f) return fail(err, "SD open failed");

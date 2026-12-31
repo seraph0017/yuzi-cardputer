@@ -11,6 +11,7 @@ idf_component_register(
         "journey_service.cpp"
         "persistence.cpp"
         "note_store.cpp"
+        "pocket_log.cpp"
         "reader_state.cpp"
         "transfer_security.cpp"
         "lib/adafruit_tca8418/Adafruit_TCA8418.cpp"
@@ -29,6 +30,7 @@ idf_component_register(
         esp_event
         esp_http_server
         esp_http_client
+        lwip
         esp_netif
         esp_wifi
         fatfs

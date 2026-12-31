@@ -2,28 +2,30 @@
 
 基于 [Pocket OS / ABVx](https://github.com/markoblogo/Pocket-OS-Cardputer-ABV) 的个人随身终端，面向 **M5Stack Cardputer ADV（ESP32-S3，240 × 135）**。优先在离线环境中记录、查阅和回放。
 
-## 当前状态
+## 2026-12-31 · P6.5 源码快照
 
-本仓库首次导入的是 2026-12-31 的本地开发快照 `7f002fb`，不是已经完成实机验收的固件发布版。
+| 阶段 | 证据与边界 |
+|---|---|
+| P6.5 · b92d4c1 | 固件已编译，主机模拟和独立复核通过。Mac 登录项已启动，**新版 ADV 尚未刷入**。 |
+| P6.4.1 · b094605 | 实机已验证应用写入、完整读回与启动，家庭 Wi-Fi 配对、真人语音转写、确认发送、回答回屏首次通过。 |
+| bc97448 | 中文新录回放有人声的历史基线。 |
 
-| 本地版本 | 验证范围 |
-| --- | --- |
-| `7f002fb` | 跨页面排版，已有主机像素检查和编译记录，未刷入 |
-| `9e71db3` | 主菜单修正，已验证写入与启动，习惯页提示贴底，未复验录放 |
-| `bc97448` | 中文界面，已确认新录音人声回放清晰 |
+短哈希为原开发仓版本，非此快照仓的提交。先看[当前状态](docs/PROJECT_STATUS.md)、[硬件验收](docs/HARDWARE_ACCEPTANCE.md)和[后续路线](docs/ROADMAP.md)。
 
-- 15 项中文启动菜单、内嵌 UI 字库、长字段省略。尚非完整中文输入或通用阅读字库。
-- 仅在识别为 ADV 且麦克风输入为 GPIO46 时释放输出并设为输入下拉。请勿直接套用到原版 Cardputer。
-- 无卡短录约 20 秒。microSD 长录、可靠同步、自动转写和 Agent 看板仍属后续计划。
-- [本地收件原型](tools/yuzi-ingest/)用于校验已导出的文件，不是联网同步服务。
+## 从首页开始
+
+- [日常首页](docs/YUZI-DAILY.md)：回车打开应用，Q 速记、T 今天、N 笔记；[离线拼音](docs/YUZI-ZH.md)用 Tab 切换中英文。无卡的 N 草稿只在内存，[Q/T 共用 16 条机身记录](docs/YUZI-POCKET.md)。
+- R 本地短录最长 20 秒，V 语音提问最长 5 秒。保留 ADV 专用 GPIO46 修复，不适用于原版 Cardputer。
+- [家庭语音](docs/YUZI-VOICE.md)：H 配对。在已刷版 V 保存后按 2；候选版也可在录制中按 2。Mac 本地转写，核对文字后才送 CC Switch；新版的速记和待办草稿要再次编辑确认才入库。
+- [收件工具](docs/YUZI-BRIDGE.md)与[本地导入](tools/yuzi-ingest/)不等于自动同步。配对前阅读[数据边界](docs/DATA_SAFETY.md)：机身 NVS 未加密。
 
 ## 界面预览
 
-左侧为旧版，右侧为候选版。下图由固件绘制函数和合成数据生成，不是 LCD 实拍。
+主机合成画面，不是实机照片。
 
-![习惯页与主菜单前后对比](docs/preview/compare.png)
+![语音问答和草稿](docs/preview/voice.png)
 
-[跨页示例](docs/preview/pages.png) · [63 个画面](docs/preview/all.png) · [15 项菜单](docs/preview/all-15.png) · [中文排版说明](docs/YUZI-ZH.md)
+[家庭 Wi-Fi](docs/preview/overview.png) · [首页](docs/preview/daily.png) · [速记待办](docs/preview/pocket.png) · [165 个画面](docs/preview/all.png) · [15 项菜单](docs/preview/all-15.png)
 
 ## 开发
 
@@ -34,7 +36,7 @@ sh tools/check_host.sh
 idf.py build
 ```
 
-主机检查和编译不代表设备验收。首次公开快照未包含本地 Git 历史和外层工作区，因此 tools/zh 下依赖历史提交或外层夹具的对比脚本需原开发环境。文档中的短提交号指本地历史。
+主机检查和编译不代表设备验收。公开快照未包含本地 Git 历史和外层工作区，因此 tools/zh 下依赖历史提交或外层夹具的对比脚本需原开发环境。文档中的短提交号指本地历史。
 
 本仓库不含设备备份、录音、个人设置或预编译固件。操作硬件前应独立核实机型、分区与备份，勿直接套用上游刷写流程。
 
